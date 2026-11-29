@@ -6,7 +6,7 @@ import sys
 import types
 from io import BytesIO
 from importlib.machinery import SourceFileLoader
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -922,7 +922,9 @@ def test_profiler_reads_concentration_profile_data(tmp_path: Path) -> None:
         ds.createDimension("field_z", 3)
         ds.createDimension("field_y", 2)
         ds.createDimension("field_x", 2)
-        ds.createVariable("time", "f8", ("time",))[:] = [3600.0, 7200.0]
+        time = ds.createVariable("time", "f8", ("time",))
+        time.units = "seconds since 2026-06-01 00:00:00 UTC"
+        time[:] = [3600.0, 7200.0]
         ds.createVariable("z", "f8", ("z",))[:] = [100.0, 200.0, 300.0, 400.0, 500.0]
         ds.createVariable("field_z", "f8", ("field_z",))[:] = [1.5, 10.0, 25.0]
         ds.createVariable("field_y", "f8", ("field_y",))[:] = [-50.0, 50.0]
@@ -951,6 +953,62 @@ def test_profiler_reads_concentration_profile_data(tmp_path: Path) -> None:
     assert profile.units == "g m-3"
     assert profile.origin_lat == pytest.approx(40.0)
     assert profile.origin_lon == pytest.approx(14.0)
+    np.testing.assert_allclose(profile.elapsed_seconds, [0.0, 3600.0])
+    assert profile.datetimes[0].isoformat() == "2026-06-01T01:00:00+00:00"
+    assert all(value.tzinfo is not None for value in profile.datetimes)
+
+
+def test_profiler_time_coordinates_from_wrf_times_and_relative_units() -> None:
+    profiler = load_profiler_tool()
+    hours = types.SimpleNamespace(units="hours", name="time")
+    ds = types.SimpleNamespace(variables={"time": hours})
+    elapsed, datetimes = profiler._time_coordinates(
+        ds,
+        2,
+        np.asarray([5.0, 6.5]),
+        ["2026-06-21_09:00:00", "2026-06-21T10:30:00Z"],
+    )
+    np.testing.assert_allclose(elapsed, [0.0, 5400.0])
+    assert datetimes[1].isoformat() == "2026-06-21T10:30:00+00:00"
+
+    elapsed, datetimes = profiler._time_coordinates(ds, 2, np.asarray([5.0, 6.5]), ["5 s", "6.5 s"])
+    np.testing.assert_allclose(elapsed, [0.0, 5400.0])
+    assert datetimes == (None, None)
+
+    elapsed, datetimes = profiler._time_coordinates(ds, 0, np.zeros(0), [])
+    assert elapsed.size == 0
+    assert datetimes == ()
+
+
+def test_profiler_renders_datetime_time_axis(tmp_path: Path) -> None:
+    pytest.importorskip("matplotlib")
+    profiler = load_profiler_tool()
+    datetimes = tuple(datetime(2026, 6, 21, hour, tzinfo=timezone.utc) for hour in range(9, 15))
+    profile = profiler.ProfileData(
+        source_name="meteo.nc",
+        variable_name="wind_speed",
+        values=np.ones((6, 3, 1, 1), dtype=float),
+        x_axis=np.asarray([0.0]),
+        y_axis=np.asarray([0.0]),
+        z_axis=np.asarray([10.0, 50.0, 100.0]),
+        time_axis=np.arange(6, dtype=float) * 3600.0,
+        time_labels=[value.isoformat() for value in datetimes],
+        units="m s-1",
+        long_name="wind speed",
+        ix=0,
+        iy=0,
+        elapsed_seconds=np.arange(6, dtype=float) * 3600.0,
+        datetimes=datetimes,
+    )
+    output = profiler.plot_profile(
+        profile,
+        tmp_path / "profile.png",
+        title=None,
+        dpi=50,
+        time_reference=7200.0,
+        time_axis_mode="datetime",
+    )
+    assert output.exists() and output.stat().st_size > 0
 
 
 def test_profiler_selects_profile_by_time_reference() -> None:
@@ -960,6 +1018,53 @@ def test_profiler_selects_profile_by_time_reference() -> None:
     assert profiler._time_reference_index(profile, 7200.0) == 1
     with pytest.raises(ValueError, match="time reference 1 is not available"):
         profiler._time_reference_index(profile, 1.0)
+
+
+def test_profiler_supports_index_seconds_and_datetime_time_axes() -> None:
+    profiler = load_profiler_tool()
+    datetimes = (
+        datetime(2026, 6, 1, 0, 0),
+        datetime(2026, 6, 1, 0, 10),
+    )
+    profile = types.SimpleNamespace(
+        values=np.zeros((2, 1, 1, 1), dtype=float),
+        time_axis=np.asarray([12.0, 22.0], dtype=float),
+        elapsed_seconds=np.asarray([0.0, 600.0], dtype=float),
+        datetimes=datetimes,
+    )
+
+    np.testing.assert_allclose(profiler._profile_time_axis(profile, "index")[0], [0.0, 1.0])
+    np.testing.assert_allclose(profiler._profile_time_axis(profile, "seconds")[0], [0.0, 600.0])
+    assert profiler._profile_time_axis(profile, "datetime")[0] == list(datetimes)
+
+
+def test_profiler_datetime_axis_requires_absolute_time_metadata() -> None:
+    profiler = load_profiler_tool()
+    profile = types.SimpleNamespace(
+        values=np.zeros((2, 1, 1, 1), dtype=float),
+        time_axis=np.asarray([0.0, 60.0], dtype=float),
+        elapsed_seconds=np.asarray([0.0, 60.0], dtype=float),
+        datetimes=(),
+    )
+
+    with pytest.raises(ValueError, match="requires CF time units"):
+        profiler._profile_time_axis(profile, "datetime")
+
+
+def test_profiler_formats_datetime_ticks_concisely() -> None:
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
+    from matplotlib.dates import ConciseDateFormatter
+
+    profiler = load_profiler_tool()
+    fig, ax = plt.subplots()
+    profiler._format_profile_time_axis(ax, "datetime")
+
+    assert isinstance(ax.xaxis.get_major_formatter(), ConciseDateFormatter)
+    fig.canvas.draw()
+    assert all(label.get_rotation() == pytest.approx(25.0) for label in ax.get_xticklabels())
+    plt.close(fig)
 
 
 def test_profiler_emission_label_adds_dem_to_source_z(tmp_path: Path) -> None:
@@ -1025,6 +1130,7 @@ def test_profiler_main_animates_selected_profile(monkeypatch: pytest.MonkeyPatch
     assert output.read_bytes() == b"GIF89a"
     assert calls[0]["duration_ms"] == 150
     assert calls[0]["loop"] == 3
+    assert calls[0]["time_axis_mode"] == "seconds"
 
 
 def test_render3d_reads_time_varying_volume(tmp_path: Path) -> None:

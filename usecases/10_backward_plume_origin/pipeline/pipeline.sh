@@ -39,7 +39,7 @@ log_step "5. Publication-ready 2-D wind map"
 MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" "${METEO_PATH}" --output "${FIGURE_DIR}/backward_meteo_map.png" --variable wind_speed --title "Backward Plume Meteorology" --dpi 600 --vector-density 18
 
 log_step "6. Publication-ready vertical wind profile"
-MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" profile "${METEO_PATH}" --output "${FIGURE_DIR}/backward_meteo_profile.png" --variable wind_speed --x 0 --y 0 --title "Backward Plume Wind Profile" --dpi 600
+MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" profile "${METEO_PATH}" --output "${FIGURE_DIR}/backward_meteo_profile.png" --variable wind_speed --x 0 --y 0 --time-axis seconds --title "Backward Plume Wind Profile" --dpi 600
 
 log_step "7. Publication-ready 3-D wind surface"
 MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" render3d "${METEO_PATH}" --output "${FIGURE_DIR}/backward_meteo_3d.png" --variable wind_speed --title "Backward Plume Wind Field" --dpi 600 --mode surface --view northeast --vertical-exaggeration 3

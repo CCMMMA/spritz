@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import numpy as np
+
 from sprtz.config import load_config
 from sprtz.models import spritzmet, spritz, particles
 from sprtz.parallel import (
@@ -62,7 +64,7 @@ def test_auto_parallel_falls_back_to_serial_without_mpi_runtime():
 
 def test_gpu_auto_falls_back_or_selects_known_backend():
     ctx = get_gpu_context("auto")
-    assert ctx.backend in {"numpy", "cupy"}
+    assert ctx.backend in {"numpy", "cupy", "mlx"}
 
 
 def test_gaussian_parallel_serial_equivalence(tmp_path):
@@ -87,4 +89,9 @@ def test_spritzmet_gpu_auto_matches_numpy(tmp_path):
     cfg = load_config("examples/minimal.json")
     serial = spritzmet.run(cfg, tmp_path / "meteo_numpy.json", "json", gpu_backend="numpy")
     auto = spritzmet.run(cfg, tmp_path / "meteo_auto.json", "json", gpu_backend="auto")
-    assert serial["wind_speed"] == auto["wind_speed"]
+    if get_gpu_context("auto").backend == "mlx":
+        # MLX on Apple Metal computes in float32, so require float32-level
+        # agreement instead of bitwise equality with the float64 NumPy path.
+        np.testing.assert_allclose(auto["wind_speed"], serial["wind_speed"], rtol=1.0e-5, atol=1.0e-6)
+    else:
+        assert serial["wind_speed"] == auto["wind_speed"]

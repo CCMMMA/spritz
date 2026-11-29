@@ -323,25 +323,28 @@ python tools/plotter.py data/output/wildfire_case/wrf_100m_wind.nc \
   --variable wind_speed \
   --center-lat 40.825 \
   --center-lon 14.52 \
+  --time-index 23 \
   --output data/output/wildfire_case/wrf_100m_wind_map.png
 
 python tools/plotter.py data/output/wildfire_case/model_compare/particles/meteo.nc \
   --variable wind_speed_10m \
   --center-lat 40.825 \
   --center-lon 14.52 \
+  --time-index 23 \
   --output data/output/wildfire_case/model_compare/particles/particles_meteo_map.png
 
 python tools/plotter.py data/output/wildfire_case/model_compare/gaussian/meteo.nc \
   --variable wind_speed_10m \
   --center-lat 40.825 \
   --center-lon 14.52 \
+  --time-index 23 \
   --output data/output/wildfire_case/model_compare/gaussian/gaussian_meteo_map.png
 
 python tools/plotter.py data/output/wildfire_case/model_compare/particles/concentration.nc \
   --variable concentration_field \
   --center-lat 40.825 \
   --center-lon 14.52 \
-  --time-index 12 \
+  --time-index 23 \
   --level-index 15 \
   --output data/output/wildfire_case/model_compare/particles/particles_concentration_map.png
   
@@ -349,7 +352,7 @@ python tools/plotter.py data/output/wildfire_case/model_compare/gaussian/concent
   --variable concentration_field \
   --center-lat 40.825 \
   --center-lon 14.52 \
-  --time-index 12 \
+  --time-index 23 \
   --level-index 15 \
   --output data/output/wildfire_case/model_compare/gaussian/gaussian_concentration_map.png
 ```
@@ -386,18 +389,22 @@ explicitly after any compute-only run, use the standalone profiler:
 ```bash
 python tools/plotter.py profile data/output/wildfire_case/model_compare/particles/meteo.nc \
   --variable wind_speed \
+  --time-axis datetime \
   --output data/output/wildfire_case/model_compare/particles/particles_meteo_vertical_profiles.png
 
 python tools/plotter.py profile data/output/wildfire_case/model_compare/gaussian/meteo.nc \
   --variable wind_speed \
+  --time-axis datetime \
   --output data/output/wildfire_case/model_compare/gaussian/gaussian_meteo_vertical_profiles.png
 
 python tools/plotter.py profile data/output/wildfire_case/model_compare/particles/concentration.nc \
   --variable concentration_field \
+  --time-axis datetime \
   --output data/output/wildfire_case/model_compare/particles/particles_concentration_vertical_profiles.png
 
 python tools/plotter.py profile data/output/wildfire_case/model_compare/gaussian/concentration.nc \
   --variable concentration_field \
+  --time-axis datetime \
   --output data/output/wildfire_case/model_compare/gaussian/gaussian_concentration_vertical_profiles.png
 ```
 

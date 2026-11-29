@@ -168,7 +168,7 @@ than silently falling back to serial execution.
 The aligned pipeline renders:
 
 - six 10 m wind maps for `Z0900` through `Z1400`;
-- one animated center-column vertical profile GIF;
+- one animated center-column vertical profile GIF with an absolute UTC date/time axis;
 - one animated terrain-aware 3-D wind-speed GIF;
 - one 3-D quiver frame for `20260621Z1200`;
 - one voxel frame for `20260621Z1200`.

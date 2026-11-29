@@ -75,7 +75,8 @@ MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" ...
 
 ### Step 6: Meteorological context profile rendering
 
-Renders a `wind_speed` profile figure from the companion meteorological context file.
+Renders a `wind_speed` profile figure from the companion meteorological context
+file with time shown as elapsed run seconds.
 
 ```bash
 MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" profile ...

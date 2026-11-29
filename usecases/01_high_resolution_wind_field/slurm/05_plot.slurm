@@ -17,5 +17,5 @@ export MPLBACKEND=Agg
   --variable wind_speed_10m --time-index 12 \
   --output "${OUT}/velalonga_wind_10m_mpi.png"
 "${PYTHON}" tools/plotter.py profile "${OUT}/wrf_100m_wind_bbox_mpi.nc" \
-  --variable wind_speed --x 0 --y 0 \
+  --variable wind_speed --x 0 --y 0 --time-axis datetime \
   --output "${OUT}/velalonga_vertical_profile_mpi.png"

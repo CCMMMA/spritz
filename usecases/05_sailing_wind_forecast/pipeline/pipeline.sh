@@ -52,7 +52,7 @@ log_step "5. Publication-ready 2-D wind map"
 MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" "${METEO_PATH}" --output "${FIGURE_DIR}/sailing_wind_map.png" --variable wind_speed --title "Sailing Wind Speed" --dpi 600 --vector-density 18
 
 log_step "6. Publication-ready vertical wind profile"
-MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" profile "${METEO_PATH}" --output "${FIGURE_DIR}/sailing_wind_profile.png" --variable wind_speed --x 0 --y 0 --title "Sailing Wind Profile" --dpi 600
+MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" profile "${METEO_PATH}" --output "${FIGURE_DIR}/sailing_wind_profile.png" --variable wind_speed --x 0 --y 0 --time-axis seconds --title "Sailing Wind Profile" --dpi 600
 
 log_step "7. Publication-ready 3-D wind surface"
 MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" render3d "${METEO_PATH}" --output "${FIGURE_DIR}/sailing_wind_3d.png" --variable wind_speed --title "Sailing Wind Field" --dpi 600 --mode surface --view northeast --vertical-exaggeration 3

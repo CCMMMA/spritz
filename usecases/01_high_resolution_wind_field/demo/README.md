@@ -339,6 +339,7 @@ Render the time-varying vertical wind-speed profile at the local grid center
 python tools/plotter.py profile \
   data/output/high_resolution_wind_field/wrf_100m_wind_bbox.nc \
   --variable wind_speed \
+  --time-axis datetime \
   --x 0 \
   --y 0 \
   --animate \

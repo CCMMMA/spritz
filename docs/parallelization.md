@@ -35,8 +35,16 @@ GPU backend modes:
 | Mode | Behavior | Recommended use |
 |---|---|---|
 | `numpy` | CPU arrays only. | Reproducibility tests, CPU-only systems. |
-| `auto` | Use CuPy only when CUDA allocation succeeds. | Portable scripts that can benefit from GPU nodes. |
+| `auto` | Use CuPy when CUDA allocation succeeds, otherwise MLX when an Apple Metal probe succeeds, otherwise NumPy. | Portable scripts that can benefit from GPU nodes. |
 | `cupy` | Require CUDA/CuPy and fail fast if unavailable. | Batch jobs where GPU allocation is expected. |
+| `mlx` | Require MLX/Metal and fail fast if unavailable. | Apple Silicon workstations. |
+
+MLX on Apple Metal computes in float32, so MLX results agree with the float64
+NumPy reference only to float32 precision (relative differences around
+`1e-7`); use `--gpu-backend numpy` when bitwise reproducibility is required.
+Kernels use only array operations available in all three backends; for
+example SpritzMet station distances use `hypot` where available and
+`sqrt(dx**2 + dy**2)` on MLX.
 
 Shared-memory backend modes:
 

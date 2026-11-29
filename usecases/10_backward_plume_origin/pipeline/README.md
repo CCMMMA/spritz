@@ -74,7 +74,7 @@ MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" ...
 
 ### Step 6: Profile rendering
 
-Renders wind profile.
+Renders a wind profile with time shown as elapsed run seconds.
 
 ```bash
 MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" profile ...

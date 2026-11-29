@@ -130,9 +130,19 @@ MPLBACKEND=Agg python tools/plotter.py profile \
 
 `tools/plotter.py profile` accepts the same broad CLI style as `tools/plotter.py`:
 input path first, `--variable`, `--output`, `--time-index`, `--dpi`, and
-`--animate`. Use `--x` and `--y` to select the local grid column. Without
-`--time-index`, static figures show a time-height section plus sampled vertical
-profiles through the simulation.
+`--animate`. Use `--x` and `--y` to select the local grid column. Set
+`--time-axis index`, `--time-axis seconds` (the default), or
+`--time-axis datetime` to show sample indexes, elapsed seconds from the beginning
+of the run, or absolute UTC date/time on the time-height axis. Absolute date/time
+requires CF time units with an epoch or a `time_datetime`/`Times` variable.
+CF epochs and ISO/WRF labels without an explicit offset are interpreted as UTC,
+and all decoded values are normalized to timezone-aware UTC. Elapsed seconds
+are derived from decoded datetimes when available, otherwise from the numeric
+`time` coordinate scaled by its `seconds`/`minutes`/`hours`/`days` units.
+Datetime ticks use a concise UTC formatter with bounded tick density so labels
+remain visible on static figures and animation frames.
+Without `--time-index`, static figures show a time-height section plus sampled
+vertical profiles through the simulation.
 When the NetCDF also contains latitude/longitude fields, profiler titles include
 the WGS84 coordinate of the local `x=0, y=0` origin point for geographic context.
 

@@ -114,6 +114,7 @@ log_step "7. Render the animated central vertical profile"
 MPLBACKEND=Agg python tools/plotter.py profile \
   "${METEO_PATH}" \
   --variable wind_speed \
+  --time-axis datetime \
   --x 0 \
   --y 0 \
   --animate \

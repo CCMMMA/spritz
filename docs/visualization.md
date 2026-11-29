@@ -70,8 +70,10 @@ near-surface profile matches dispersion sampling.
 Use `tools/plotter.py profile` to create the same style of vertical profile figure from
 any compatible Sprtz NetCDF product. It supports meteo wind profiles and plume
 concentration profiles, uses `--x`/`--y` to select the sampled local grid
-column, and supports `--animate` plus `--gif-loop` for simulation-long profile
-GIFs. When latitude/longitude variables are available, the profile figure shows
+column, supports `--time-axis index|seconds|datetime`, and supports `--animate`
+plus `--gif-loop` for simulation-long profile GIFs. The `seconds` mode is
+relative to the beginning of the run; `datetime` uses absolute UTC metadata.
+When latitude/longitude variables are available, the profile figure shows
 the WGS84 coordinate of the local `x=0, y=0` point. Use `tools/plotter.py render3d` for
 reproducible three-dimensional surface or voxel views of `z,y,x` and
 `time,z,y,x` fields, including animated GIFs. It renders all vertical levels by

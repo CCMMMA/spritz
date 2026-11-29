@@ -283,7 +283,13 @@ def build_meteorology(
         if ctx.is_root:
             LOGGER.info("SpritzMet: applying inverse-distance station downscaling")
         for station in config.stations:
-            dist = xp.hypot(xxa - station.x, yya - station.y)
+            # Euclidean station distance. Prefer the array module's hypot so
+            # NumPy/CuPy outputs stay bit-identical to earlier releases; MLX
+            # has no hypot, so fall back to sqrt(dx^2 + dy^2) there.
+            dx = xxa - station.x
+            dy = yya - station.y
+            hypot = getattr(xp, "hypot", None)
+            dist = hypot(dx, dy) if hypot is not None else xp.sqrt(dx * dx + dy * dy)
             w = 1.0 / xp.maximum(dist, 1.0) ** power
             su, sv = wind_components(station.wind_speed, station.wind_dir)
             u += w * su

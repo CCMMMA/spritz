@@ -8,6 +8,7 @@ import json
 import logging
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -56,6 +57,8 @@ class ProfileData:
     origin_lon: float | None = None
     terrain_m: np.ndarray | None = None
     z_reference: str = "height_above_sea_level"
+    elapsed_seconds: np.ndarray | None = None
+    datetimes: tuple[datetime | None, ...] = ()
 
     @property
     def profiles(self) -> np.ndarray:
@@ -146,6 +149,79 @@ def _time_labels(ds: Any, count: int, time_axis: np.ndarray) -> list[str]:
         if labels:
             return labels[:count]
     return [f"{float(value):g} s" for value in time_axis[:count]]
+
+
+def _parse_datetime_label(value: str) -> datetime | None:
+    text = value.strip().replace("_", " ")
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
+
+
+def _as_utc_datetime(value: Any) -> datetime:
+    tzinfo = getattr(value, "tzinfo", None)
+    converted = datetime(
+        value.year,
+        value.month,
+        value.day,
+        value.hour,
+        value.minute,
+        value.second,
+        getattr(value, "microsecond", 0),
+        tzinfo=tzinfo or timezone.utc,
+    )
+    return converted.astimezone(timezone.utc)
+
+
+def _time_coordinates(
+    ds: Any,
+    count: int,
+    time_axis: np.ndarray,
+    labels: Sequence[str],
+) -> tuple[np.ndarray, tuple[datetime | None, ...]]:
+    if count <= 0:
+        return np.zeros(0, dtype=float), ()
+    datetimes: list[datetime | None] = [_parse_datetime_label(label) for label in labels[:count]]
+    time_variable = _find_variable(ds, TIME_NAMES)
+    if time_variable is not None:
+        units = str(getattr(time_variable, "units", "")).strip()
+        if " since " in units.lower():
+            try:
+                from netCDF4 import num2date
+
+                calendar = str(getattr(time_variable, "calendar", "standard"))
+                decoded = num2date(
+                    time_axis[:count],
+                    units=units,
+                    calendar=calendar,
+                    only_use_cftime_datetimes=False,
+                )
+                # Normalize every decoded value (naive datetime, cftime
+                # real_datetime, or non-standard-calendar cftime object) to a
+                # plain timezone-aware UTC datetime so label-derived and
+                # CF-decoded datetimes compare and plot consistently.
+                datetimes = [_as_utc_datetime(value) for value in np.ravel(decoded)]
+            except Exception as exc:
+                LOGGER.debug("could not decode CF time units %r: %s", units, exc)
+    if len(datetimes) == count and count > 0 and all(value is not None for value in datetimes):
+        first = datetimes[0]
+        assert first is not None
+        elapsed = np.asarray([(value - first).total_seconds() for value in datetimes if value is not None], dtype=float)
+        return elapsed, tuple(datetimes)
+    units = str(getattr(time_variable, "units", "")).lower() if time_variable is not None else ""
+    scale = 1.0
+    if units.startswith(("minute", "min ")):
+        scale = 60.0
+    elif units.startswith(("hour", "hr ")):
+        scale = 3600.0
+    elif units.startswith(("day",)):
+        scale = 86400.0
+    elapsed = (np.asarray(time_axis[:count], dtype=float) - float(time_axis[0])) * scale
+    return elapsed, tuple(datetimes)
 
 
 def _axis_values(ds: Any, names: Sequence[str], size: int, dimension_name: str | None = None) -> np.ndarray:
@@ -281,6 +357,7 @@ def read_profile_data(
         z_variable = ds.variables.get(dimensions[1]) if dimensions[1] is not None else _find_variable(ds, Z_NAMES)
         time_axis = _axis_values(ds, TIME_NAMES, time_count, dimensions[0])
         labels = _time_labels(ds, time_count, time_axis)
+        elapsed_seconds, datetimes = _time_coordinates(ds, time_count, time_axis, labels)
         terrain_m = _read_surface_altitude(ds, y_count, x_count)
         z_reference = _vertical_reference(ds, actual, z_variable)
         origin_ix = int(np.argmin(np.abs(x_axis - 0.0)))
@@ -311,6 +388,8 @@ def read_profile_data(
         origin_lon=origin_lon,
         terrain_m=terrain_m,
         z_reference=z_reference,
+        elapsed_seconds=elapsed_seconds,
+        datetimes=datetimes,
     )
 
 
@@ -451,6 +530,7 @@ def plot_profile(
     time_reference: float | None = None,
     emission_points: Sequence[EmissionPoint] = (),
     coordinate_format: str = "ddm",
+    time_axis_mode: str = "seconds",
 ) -> Path:
     plt = _load_matplotlib()
     from matplotlib.colors import BoundaryNorm, ListedColormap
@@ -472,8 +552,9 @@ def plot_profile(
         heat_norm = BoundaryNorm(WIND_SPEED_KNOT_LEVELS, heat_cmap.N, clip=True)
     if _is_concentration_profile(profile):
         heat_cmap.set_bad((0.0, 0.0, 0.0, 0.0))
+    time_coordinates, time_axis_label = _profile_time_axis(profile, time_axis_mode)
     mesh = ax_heat.pcolormesh(
-        profile.time_axis,
+        time_coordinates,
         profile.z_axis,
         plot_profiles.T,
         shading="auto",
@@ -486,14 +567,15 @@ def plot_profile(
     label = f"{profile.long_name}{f' [{units}]' if units else ''}"
     cbar.set_label(label)
     ax_heat.set_title("Time-height section")
-    ax_heat.set_xlabel("time reference")
+    ax_heat.set_xlabel(time_axis_label)
+    _format_profile_time_axis(ax_heat, time_axis_mode)
     ax_heat.set_ylabel(_vertical_axis_label(profile))
     local_ground = _local_ground(profile)
     if local_ground is not None:
         ax_heat.axhline(local_ground, color="0.85", linewidth=1.0, linestyle="--")
     if time_reference is not None:
         index = _time_reference_index(profile, time_reference)
-        ax_heat.axvline(profile.time_axis[index], color="white", linewidth=1.6)
+        ax_heat.axvline(time_coordinates[index], color="white", linewidth=1.6)
         indexes = [index]
     else:
         sample_count = min(6, profiles.shape[0])
@@ -522,6 +604,11 @@ def plot_profile(
     ax_profiles.legend(fontsize=6, loc="best")
     summary = _emission_summary_text(emission_points)
     if summary:
+        line_count = summary.count("\n") + 1
+        bottom_margin = min(0.22, 0.075 + 0.035 * (line_count - 1))
+        layout_engine = fig.get_layout_engine()
+        if layout_engine is not None:
+            layout_engine.set(rect=(0.0, bottom_margin, 1.0, 1.0 - bottom_margin))
         fig.text(
             0.012,
             0.012,
@@ -557,6 +644,41 @@ def _time_reference_index(profile: ProfileData, time_reference: float) -> int:
     return int(matches[0])
 
 
+def _profile_time_axis(profile: ProfileData, mode: str) -> tuple[Any, str]:
+    if mode == "index":
+        return np.arange(profile.values.shape[0], dtype=float), "time index"
+    if mode == "seconds":
+        elapsed = profile.elapsed_seconds
+        if elapsed is None:
+            elapsed = np.asarray(profile.time_axis, dtype=float) - float(profile.time_axis[0])
+        return elapsed, "seconds from beginning of run [s]"
+    if mode == "datetime":
+        datetimes = profile.datetimes
+        if len(datetimes) != profile.values.shape[0] or any(value is None for value in datetimes):
+            raise ValueError(
+                "--time-axis datetime requires CF time units with an absolute epoch "
+                "or a time_datetime/Times variable"
+            )
+        return list(datetimes), "date/time [UTC]"
+    raise ValueError(f"unsupported time-axis mode {mode!r}")
+
+
+def _format_profile_time_axis(ax: Any, mode: str) -> None:
+    if mode == "datetime":
+        from matplotlib import dates as mdates
+
+        locator = mdates.AutoDateLocator(minticks=3, maxticks=7, interval_multiples=True, tz=timezone.utc)
+        ax.xaxis.set_major_locator(locator)
+        ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator, tz=timezone.utc))
+        ax.tick_params(axis="x", labelrotation=25)
+        for label in ax.get_xticklabels():
+            label.set_horizontalalignment("right")
+        return
+    from matplotlib.ticker import MaxNLocator
+
+    ax.xaxis.set_major_locator(MaxNLocator(nbins=7, min_n_ticks=3, integer=mode == "index"))
+
+
 def _write_gif(frame_paths: Sequence[Path], output_path: str | Path, *, duration_ms: int, loop: int) -> Path:
     if not frame_paths:
         raise ValueError("animation requires at least one frame")
@@ -590,6 +712,7 @@ def plot_profile_animation(
     loop: int,
     emission_points: Sequence[EmissionPoint] = (),
     coordinate_format: str = "ddm",
+    time_axis_mode: str = "seconds",
 ) -> Path:
     with tempfile.TemporaryDirectory(prefix="sprtz_profiler_frames_") as tmp:
         frame_paths: list[Path] = []
@@ -603,6 +726,7 @@ def plot_profile_animation(
                 time_reference=float(time_reference),
                 emission_points=emission_points,
                 coordinate_format=coordinate_format,
+                time_axis_mode=time_axis_mode,
             )
             frame_paths.append(frame_path)
             LOGGER.info(
@@ -623,6 +747,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--y", "--y-m", dest="y_m", type=float, default=0.0, help="local y coordinate for the sampled column")
     parser.add_argument("--time-reference", type=float, default=None, help="NetCDF time-coordinate value to highlight")
     parser.add_argument("--time-index", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--time-axis",
+        choices=("index", "seconds", "datetime"),
+        default="seconds",
+        help="time-axis representation: sample index, seconds from run start (default), or absolute date/time",
+    )
     parser.add_argument("--title", default=None, help="figure title")
     parser.add_argument("--config", default=None, help="optional Sprtz JSON config; shows emission point z ASL and z AGL heights")
     parser.add_argument(
@@ -660,6 +790,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 loop=args.gif_loop,
                 emission_points=emission_points,
                 coordinate_format=args.coordinate_format,
+                time_axis_mode=args.time_axis,
             )
         else:
             time_reference = args.time_reference
@@ -678,6 +809,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 time_reference=time_reference,
                 emission_points=emission_points,
                 coordinate_format=args.coordinate_format,
+                time_axis_mode=args.time_axis,
             )
     except KeyboardInterrupt:
         LOGGER.warning("interrupted; stopping profile generation")

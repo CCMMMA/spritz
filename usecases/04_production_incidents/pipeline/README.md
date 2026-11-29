@@ -83,7 +83,7 @@ MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" ...
 
 ### Step 6: Vertical profile rendering
 
-Renders a source-column vertical profile.
+Renders a source-column vertical profile with time shown as elapsed run seconds.
 
 ```bash
 MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" profile ...
