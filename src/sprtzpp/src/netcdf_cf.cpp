@@ -141,16 +141,17 @@ int write_cf_time_coordinate(NcFile& f, std::size_t ntime, const std::vector<std
       values.push_back(static_cast<double>(d.utc_seconds() - base.utc_seconds()) + (d.microsecond - base.microsecond) * 1e-6);
       iso.push_back(d.iso_utc());
     }
-    f.put_double(t, values);
+    // Slab writes with explicit counts also fill an unlimited time dimension.
+    f.put_double_slab(t, {0}, {values.size()}, values.data());
     int tdt = f.def_var("time_datetime", nct::STRING, {"time"});
     f.att_text(tdt, "long_name", "ISO-8601 UTC time");
-    f.put_strings(tdt, iso);
+    f.put_strings_slab(tdt, 0, iso);
   } else {
     f.att_text(t, "units", "seconds since 1970-01-01 00:00:00 UTC");
     f.att_text(t, "comment", "No absolute UTC datetime was available; value is an ordinal timestep.");
     std::vector<double> values(ntime);
     for (std::size_t i = 0; i < ntime; ++i) values[i] = static_cast<double>(i);
-    f.put_double(t, values);
+    f.put_double_slab(t, {0}, {values.size()}, values.data());
   }
   return t;
 }
@@ -548,13 +549,19 @@ void write_field_static(NcFile& f, std::size_t nx, std::size_t ny, const std::ve
   }
 }
 
+// zlib level of the dense concentration fields (Python DENSE_FIELD_COMPLEVEL).
+constexpr int DENSE_FIELD_DEFLATE_LEVEL = 2;
+
 std::vector<int> def_field_vars(NcFile& f, bool surface, bool has_ll) {
   std::vector<int> ids;
   const char* defs[3][3] = {{"concentration_field", "g m-3", "gridded mass concentration"},
                             {"dry_flux_field", "g m-2 s-1", "gridded dry deposition flux"},
                             {"wet_flux_field", "g m-2 s-1", "gridded wet deposition flux"}};
   for (auto& d : defs) {
-    int v = f.def_var(d[0], nct::DOUBLE, {"time", "field_z", "field_y", "field_x"}, true);
+    int v = f.def_var(d[0], nct::DOUBLE, {"time", "field_z", "field_y", "field_x"}, true, DENSE_FIELD_DEFLATE_LEVEL);
+    // One chunk per (time, level) map, as Python _dense_field_chunks: each
+    // streamed time step compresses its own chunks exactly once.
+    f.def_chunking(v, {1, 1, std::max<std::size_t>(1, f.dim_len("field_y")), std::max<std::size_t>(1, f.dim_len("field_x"))});
     f.att_text(v, "units", d[1]);
     f.att_text(v, "long_name", d[2]);
     std::string coords = "time field_z field_y field_x";

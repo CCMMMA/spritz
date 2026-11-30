@@ -1,8 +1,8 @@
 // Sprtz C++ implementation (sprtzpp) - MIT License, clean-room.
 #include "sprtzpp/parallel.hpp"
 
+#include <algorithm>
 #include <cstdlib>
-
 #include <stdexcept>
 
 #include "sprtzpp/cuda_kernels.hpp"
@@ -67,6 +67,14 @@ void Parallel::finalize() {
   int finalized = 0;
   MPI_Finalized(&finalized);
   if (g_mpi_initialized_here && !finalized) MPI_Finalize();
+#endif
+}
+
+void Parallel::abort(int code) {
+#ifdef SPRTZPP_HAVE_MPI
+  if (mpi_active() && instance().size_ > 1) MPI_Abort(MPI_COMM_WORLD, code);
+#else
+  (void)code;
 #endif
 }
 
@@ -187,6 +195,66 @@ void Parallel::bcast(std::string& text) const {
   if (n) MPI_Bcast(&text[0], static_cast<int>(n), MPI_CHAR, 0, MPI_COMM_WORLD);
 #else
   (void)text;
+#endif
+}
+
+void Parallel::send(const std::vector<double>& values, int dest, int tag) const {
+#ifdef SPRTZPP_HAVE_MPI
+  if (!enabled_) return;
+  long long n = static_cast<long long>(values.size());
+  MPI_Send(&n, 1, MPI_LONG_LONG, dest, tag, MPI_COMM_WORLD);
+  // Large payloads are sent in INT_MAX-safe chunks.
+  const long long chunk = 1LL << 28;
+  for (long long off = 0; off < n; off += chunk)
+    MPI_Send(values.data() + off, static_cast<int>(std::min(chunk, n - off)), MPI_DOUBLE, dest, tag, MPI_COMM_WORLD);
+#else
+  (void)values;
+  (void)dest;
+  (void)tag;
+#endif
+}
+
+void Parallel::recv(std::vector<double>& values, int source, int tag) const {
+#ifdef SPRTZPP_HAVE_MPI
+  if (!enabled_) return;
+  long long n = 0;
+  MPI_Recv(&n, 1, MPI_LONG_LONG, source, tag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+  values.resize(static_cast<std::size_t>(n));
+  const long long chunk = 1LL << 28;
+  for (long long off = 0; off < n; off += chunk)
+    MPI_Recv(values.data() + off, static_cast<int>(std::min(chunk, n - off)), MPI_DOUBLE, source, tag, MPI_COMM_WORLD,
+             MPI_STATUS_IGNORE);
+#else
+  (void)values;
+  (void)source;
+  (void)tag;
+#endif
+}
+
+void Parallel::send(const std::string& text, int dest, int tag) const {
+#ifdef SPRTZPP_HAVE_MPI
+  if (!enabled_) return;
+  long long n = static_cast<long long>(text.size());
+  MPI_Send(&n, 1, MPI_LONG_LONG, dest, tag, MPI_COMM_WORLD);
+  if (n) MPI_Send(text.data(), static_cast<int>(n), MPI_CHAR, dest, tag, MPI_COMM_WORLD);
+#else
+  (void)text;
+  (void)dest;
+  (void)tag;
+#endif
+}
+
+void Parallel::recv(std::string& text, int source, int tag) const {
+#ifdef SPRTZPP_HAVE_MPI
+  if (!enabled_) return;
+  long long n = 0;
+  MPI_Recv(&n, 1, MPI_LONG_LONG, source, tag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+  text.resize(static_cast<std::size_t>(n));
+  if (n) MPI_Recv(&text[0], static_cast<int>(n), MPI_CHAR, source, tag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+#else
+  (void)text;
+  (void)source;
+  (void)tag;
 #endif
 }
 

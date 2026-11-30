@@ -93,6 +93,7 @@ mpiexec -n $SLURM_NTASKS sprtz-backward --config examples/backward_plume.json --
 
 - Use `--parallel mpi` when SLURM allocated multiple ranks.
 - Use `--thread-backend auto --threads-per-rank $SLURM_CPUS_PER_TASK` for hybrid CPU jobs.
+- With conda-forge Open MPI on a single node, export `OMPI_MCA_pml=ob1 OMPI_MCA_btl=self,vader OMPI_MCA_mtl=^ofi` to avoid slow UCX device probing in `MPI_Init` (see `docs/performance.md`).
 - Use `--gpu-backend cupy` only when CUDA/CuPy is guaranteed; otherwise use `auto`.
 - Keep output directories per job to avoid concurrent writes.
 - Run `sprtz doctor --require-mpi` on the target node before production jobs.

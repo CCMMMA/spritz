@@ -68,7 +68,12 @@ struct DownscaleOptions {
 
 // Returns the full product on rank 0 (other ranks receive an empty grid).
 LocalMeteorology downscale_wrf_to_local_grid(const spritzwrf::WRFField& wrf, const DownscaleOptions& options);
-std::string write_local_meteorology(const std::string& path, const LocalMeteorology& met, bool prefer_netcdf);
+// deflate_level: zlib level 0..9 of every NetCDF variable (0 disables it).
+std::string write_local_meteorology(const std::string& path, const LocalMeteorology& met, bool prefer_netcdf, int deflate_level = 4);
+// Append the frames of ``met`` to a product written by write_local_meteorology
+// that already holds ``start`` frames; returns false (file untouched) when
+// appending is not possible and the caller must rewrite the product.
+bool append_local_meteorology(const std::string& path, const LocalMeteorology& met, std::size_t start, const std::string& source);
 
 // Use-case 01 orchestration (``usecases/common/wind_downscaling_cli.py``).
 struct WindWorkflowOptions {
@@ -89,6 +94,9 @@ struct WindWorkflowOptions {
   std::optional<double> temporal_resolution_s;
   bool json = false;
   std::string gpu_backend = "numpy";
+  std::string decomposition = "auto";  // auto | frames | rows
+  long checkpoint_interval = 6;         // 0: final product only
+  int netcdf_deflate_level = 4;         // 0..9, 0 disables compression
 };
 int run_wind_workflow(const WindWorkflowOptions& options);
 

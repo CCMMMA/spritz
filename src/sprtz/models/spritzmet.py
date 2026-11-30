@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import csv
+import hashlib
+import os
 from dataclasses import asdict, dataclass
 import logging
 from pathlib import Path
@@ -24,6 +27,7 @@ from sprtz.io.netcdf_cf import (
     available as netcdf_available,
     cf_time_units,
     iso_utc,
+    parse_utc_datetime,
     set_spatiotemporal_coordinates,
     write_cf_meteorology,
     write_cf_time_coordinate,
@@ -630,6 +634,46 @@ def _idw_neighbour_plan(
     return _idw_neighbour_plan_from_points(src_points, dst_points, power=power, k=k)
 
 
+# Exact k-nearest search tuning.  Destination points are processed in
+# contiguous chunks (row segments of the target grid, hence compact boxes);
+# each chunk only scans source points inside its bounding box expanded by a
+# search radius.  Rows whose k-th neighbour lies farther than that radius are
+# re-searched against every source point, so the plan stays exact.
+IDW_BRUTE_FORCE_MAX_PAIRS = 4_000_000
+IDW_CHUNK_POINTS = 1024
+IDW_SEARCH_RADIUS_SPACINGS = 4.0
+IDW_PLAN_CACHE_SIZE = 8
+_IDW_PLAN_CACHE: "OrderedDict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]" = OrderedDict()
+
+
+def clear_idw_plan_cache() -> None:
+    """Forget cached IDW neighbour plans (used by tests and long-lived services)."""
+    _IDW_PLAN_CACHE.clear()
+
+
+def _select_k_nearest(d2: np.ndarray, cand_index: np.ndarray, k_eff: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the k nearest (index, d2) per row ordered by (d2, source index).
+
+    The deterministic ordering matches the C++ implementation, so the
+    normalisation sums of both implementations add the same terms in the
+    same order.
+    """
+    if d2.shape[1] > k_eff:
+        part = np.argpartition(d2, k_eff - 1, axis=1)[:, :k_eff]
+    else:
+        part = np.broadcast_to(np.arange(d2.shape[1]), d2.shape).copy()
+    part_d2 = np.take_along_axis(d2, part, axis=1)
+    part_idx = cand_index[part]
+    order = np.lexsort((part_idx, part_d2), axis=-1)
+    return np.take_along_axis(part_idx, order, axis=1), np.take_along_axis(part_d2, order, axis=1)
+
+
+def _squared_distances(src_points: np.ndarray, dst_points: np.ndarray) -> np.ndarray:
+    # Same arithmetic as the C++ build_idw_plan: (sx - dx)^2 + (sy - dy)^2.
+    delta = src_points[np.newaxis, :, :] - dst_points[:, np.newaxis, :]
+    return np.sum(delta * delta, axis=2)
+
+
 def _idw_neighbour_plan_from_points(
     src_points: np.ndarray,
     dst_points: np.ndarray,
@@ -647,27 +691,63 @@ def _idw_neighbour_plan_from_points(
         raise ValueError("source and destination points must be two-dimensional arrays with matching coordinate dimensions")
     if src_points.shape[0] == 0 or dst_points.shape[0] == 0:
         raise ValueError("source and destination point arrays must not be empty")
-    k_eff = min(k, src_points.shape[0])
-    nearest_all = np.empty((dst_points.shape[0], k_eff), dtype=int)
-    weights_all = np.empty((dst_points.shape[0], k_eff), dtype=float)
-    exact_all = np.full(dst_points.shape[0], -1, dtype=int)
-    chunk_size = max(1, min(128, max(1, 5_000_000 // max(src_points.shape[0], 1))))
-    for start in range(0, dst_points.shape[0], chunk_size):
-        stop = min(start + chunk_size, dst_points.shape[0])
-        delta = src_points[np.newaxis, :, :] - dst_points[start:stop, np.newaxis, :]
-        d2 = np.sum(delta * delta, axis=2)
-        nearest = np.argpartition(d2, k_eff - 1, axis=1)[:, :k_eff]
-        nearest_d2 = np.take_along_axis(d2, nearest, axis=1)
-        exact = nearest_d2 == 0.0
-        has_exact = np.any(exact, axis=1)
-        weights = 1.0 / np.maximum(nearest_d2, 1.0e-20) ** (power / 2.0)
-        weights /= np.sum(weights, axis=1, keepdims=True)
-        if np.any(has_exact):
-            exact_rows = np.where(has_exact)[0]
-            exact_cols = np.argmax(exact[has_exact], axis=1)
-            exact_all[start + exact_rows] = nearest[exact_rows, exact_cols]
-        nearest_all[start:stop, :] = nearest
-        weights_all[start:stop, :] = weights
+    n_src = src_points.shape[0]
+    n_dst = dst_points.shape[0]
+    k_eff = min(k, n_src)
+    nearest_all = np.empty((n_dst, k_eff), dtype=int)
+    d2_all = np.empty((n_dst, k_eff), dtype=float)
+    all_index = np.arange(n_src)
+
+    def brute(rows: np.ndarray) -> None:
+        # Step 1 (fallback): exact scan of every source point, bounded memory.
+        chunk = max(1, min(128, 5_000_000 // max(n_src, 1)))
+        for start in range(0, rows.size, chunk):
+            sel = rows[start:start + chunk]
+            idx, d2 = _select_k_nearest(_squared_distances(src_points, dst_points[sel]), all_index, k_eff)
+            nearest_all[sel] = idx
+            d2_all[sel] = d2
+
+    if n_src * n_dst <= IDW_BRUTE_FORCE_MAX_PAIRS or src_points.shape[1] != 2:
+        brute(np.arange(n_dst))
+    else:
+        # Step 2: search radius from the mean source spacing over the source
+        # bounding box; it only affects speed, never the selected neighbours.
+        span = np.ptp(src_points, axis=0)
+        spacing = float(np.sqrt(max(span[0] * span[1], 1.0) / n_src))
+        radius = IDW_SEARCH_RADIUS_SPACINGS * spacing * max(1.0, np.sqrt(k_eff / 4.0))
+        sx = src_points[:, 0]
+        sy = src_points[:, 1]
+        fallback: list[np.ndarray] = []
+        for start in range(0, n_dst, IDW_CHUNK_POINTS):
+            stop = min(start + IDW_CHUNK_POINTS, n_dst)
+            block = dst_points[start:stop]
+            lo = block.min(axis=0) - radius
+            hi = block.max(axis=0) + radius
+            # Step 3: candidate sources inside the expanded chunk box.
+            cand = np.flatnonzero((sx >= lo[0]) & (sx <= hi[0]) & (sy >= lo[1]) & (sy <= hi[1]))
+            rows = np.arange(start, stop)
+            if cand.size < k_eff:
+                fallback.append(rows)
+                continue
+            idx, d2 = _select_k_nearest(_squared_distances(src_points[cand], block), cand, k_eff)
+            nearest_all[start:stop] = idx
+            d2_all[start:stop] = d2
+            # Step 4: exactness check.  Every source within the k-th distance
+            # of a destination lies within that distance of the chunk box, so
+            # the candidate set is complete whenever d_k <= radius.
+            bad = d2[:, -1] > radius * radius
+            if np.any(bad):
+                fallback.append(rows[bad])
+        if fallback:
+            brute(np.concatenate(fallback))
+    # Step 5: inverse-distance weights, normalised in (d2, index) order.
+    weights_all = 1.0 / np.maximum(d2_all, 1.0e-20) ** (power / 2.0)
+    weights_all /= np.sum(weights_all, axis=1, keepdims=True)
+    exact = d2_all == 0.0
+    exact_all = np.full(n_dst, -1, dtype=int)
+    has_exact = np.any(exact, axis=1)
+    if np.any(has_exact):
+        exact_all[has_exact] = nearest_all[has_exact, np.argmax(exact[has_exact], axis=1)]
     return nearest_all, weights_all, exact_all
 
 
@@ -701,11 +781,32 @@ def _local_projected_idw_plan(
     src_lon_arr = np.asarray(src_lon, dtype=float)
     if src_lat_arr.shape != src_lon_arr.shape:
         raise ValueError(f"source latitude/longitude shape mismatch: {src_lat_arr.shape} vs {src_lon_arr.shape}")
+    dst_x_arr = np.ascontiguousarray(dst_x, dtype=float)
+    dst_y_arr = np.ascontiguousarray(dst_y, dtype=float)
+    # The plan depends only on geometry, so hourly WRF frames on the same
+    # grid reuse it.  The key hashes the exact coordinate bytes.
+    digest = hashlib.blake2b(digest_size=20)
+    for array in (src_lat_arr, src_lon_arr, dst_x_arr, dst_y_arr):
+        digest.update(repr(array.shape).encode())
+        digest.update(np.ascontiguousarray(array).tobytes())
+    digest.update(repr((float(center_lat), float(center_lon), float(power), int(neighbours))).encode())
+    key = digest.hexdigest()
+    cached = _IDW_PLAN_CACHE.get(key)
+    if cached is not None:
+        _IDW_PLAN_CACHE.move_to_end(key)
+        LOGGER.debug("SpritzMet: reusing cached IDW neighbour plan %s", key[:12])
+        return cached
     transformer = Transformer.from_crs(CRS.from_epsg(4326), local_crs(center_lat, center_lon), always_xy=True)
     src_x, src_y = transformer.transform(src_lon_arr, src_lat_arr)
     src_points = np.column_stack([np.asarray(src_x, dtype=float).ravel(), np.asarray(src_y, dtype=float).ravel()])
-    dst_points = np.column_stack([np.asarray(dst_x, dtype=float).ravel(), np.asarray(dst_y, dtype=float).ravel()])
-    return _idw_neighbour_plan_from_points(src_points, dst_points, power=power, k=neighbours)
+    dst_points = np.column_stack([dst_x_arr.ravel(), dst_y_arr.ravel()])
+    plan = _idw_neighbour_plan_from_points(src_points, dst_points, power=power, k=neighbours)
+    for array in plan:
+        array.setflags(write=False)
+    _IDW_PLAN_CACHE[key] = plan
+    while len(_IDW_PLAN_CACHE) > IDW_PLAN_CACHE_SIZE:
+        _IDW_PLAN_CACHE.popitem(last=False)
+    return plan
 
 
 def _metadata_list(metadata: dict[str, Any] | None, key: str) -> list[Any]:
@@ -1950,6 +2051,50 @@ def downscale_wrf_to_local_grid(
             metadata=wrf.metadata,
             idw_plan=idw_plan,
         )
+    if ctx.enabled:
+        # MPI row decomposition covers the IDW interpolation only.  Rank 0
+        # gathers the interpolated rows and applies every terrain, physics and
+        # station operator to the full grid, because slopes, smoothing and the
+        # mass-consistency solver couple neighbouring rows; running them on
+        # row slabs would make MPI results differ from serial ones.
+        LOGGER.debug("SpritzMet: rank %s gathering interpolated rows [%s:%s)", ctx.rank, row_start, row_stop)
+        pieces = ctx.gather((row_start, u, v, precipitation_rate, u10m, v10m, temperature_2m_c, relative_humidity_2m))
+        if not ctx.is_root:
+            return LocalMeteorology(
+                local_xx,
+                local_yy,
+                local_dst_lat,
+                local_dst_lon,
+                u,
+                v,
+                precipitation_rate,
+                center_lat,
+                center_lon,
+                dx_m,
+                dy_m,
+                str(wrf.source_path),
+                downscaling_metadata={
+                    "parallel": "mpi-domain",
+                    "parallel_rank_partial": True,
+                    "parallel_row_start": row_start,
+                    "parallel_row_stop": row_stop,
+                },
+            )
+        assert pieces is not None
+        ordered = sorted(pieces, key=lambda piece: piece[0])
+
+        def _rows(position: int) -> np.ndarray | None:
+            parts = [piece[position] for piece in ordered]
+            if any(part is None for part in parts):
+                return None
+            return np.concatenate([np.asarray(part) for part in parts], axis=-2)
+
+        u, v, precipitation_rate = _rows(1), _rows(2), _rows(3)
+        u10m, v10m = _rows(4), _rows(5)
+        temperature_2m_c, relative_humidity_2m = _rows(6), _rows(7)
+        row_start, row_stop = 0, ny
+        local_xx, local_yy, local_dst_lat, local_dst_lon = xx, yy, dst_lat, dst_lon
+        local_dem, local_land_cover = dem_elevation_m, land_cover
     u, v, precipitation_rate, downscaling_metadata = _apply_surface_downscaling(
         u,
         v,
@@ -2090,50 +2235,6 @@ def downscale_wrf_to_local_grid(
                 downscaling_metadata[key] = wrf.metadata[key]
     if terrain_input_metadata:
         downscaling_metadata = {**downscaling_metadata, **terrain_input_metadata}
-    if ctx.enabled:
-        LOGGER.debug("SpritzMet: rank %s gathering WRF downscaling rows [%s:%s)", ctx.rank, row_start, row_stop)
-        pieces = ctx.gather(
-            (
-                row_start,
-                row_stop,
-                u,
-                v,
-                precipitation_rate,
-                u10m,
-                v10m,
-                temperature_2m_c,
-                relative_humidity_2m,
-            )
-        )
-        if ctx.is_root:
-            assert pieces is not None
-            full_shape = (u.shape[0], u.shape[1], ny, nx)
-            full_surface_shape = (u.shape[0], ny, nx)
-            full_u = np.zeros(full_shape, dtype=float)
-            full_v = np.zeros(full_shape, dtype=float)
-            full_precipitation = np.zeros(full_surface_shape, dtype=float)
-            full_u10m = np.zeros(full_surface_shape, dtype=float) if u10m is not None else None
-            full_v10m = np.zeros(full_surface_shape, dtype=float) if v10m is not None else None
-            full_temperature_2m_c = np.zeros(full_surface_shape, dtype=float) if temperature_2m_c is not None else None
-            full_relative_humidity_2m = np.zeros(full_surface_shape, dtype=float) if relative_humidity_2m is not None else None
-            for start, stop, uu, vv, pp, uu10, vv10, tt2, rh2 in pieces:
-                full_u[:, :, start:stop, :] = uu
-                full_v[:, :, start:stop, :] = vv
-                full_precipitation[:, start:stop, :] = pp
-                if full_u10m is not None and uu10 is not None:
-                    full_u10m[:, start:stop, :] = uu10
-                if full_v10m is not None and vv10 is not None:
-                    full_v10m[:, start:stop, :] = vv10
-                if full_temperature_2m_c is not None and tt2 is not None:
-                    full_temperature_2m_c[:, start:stop, :] = tt2
-                if full_relative_humidity_2m is not None and rh2 is not None:
-                    full_relative_humidity_2m[:, start:stop, :] = rh2
-            u, v, precipitation_rate = full_u, full_v, full_precipitation
-            u10m, v10m = full_u10m, full_v10m
-            temperature_2m_c = full_temperature_2m_c
-            relative_humidity_2m = full_relative_humidity_2m
-            downscaling_metadata["parallel_row_start"] = 0
-            downscaling_metadata["parallel_row_stop"] = ny
     LOGGER.info(
         "SpritzMet: downscaling complete wind_shape=%s precipitation_shape=%s",
         u.shape,
@@ -2169,157 +2270,288 @@ def downscale_wrf_to_local_grid(
     )
 
 
+DEFAULT_NETCDF_DEFLATE_LEVEL = 4
+# Largest horizontal map (bytes) stored as one HDF5 chunk; bigger grids keep
+# the library default chunking (HDF5 chunks must stay below 4 GiB).
+MAX_MAP_CHUNK_BYTES = 256 * 1024 * 1024
+
+
+def validate_deflate_level(level: int) -> int:
+    """Return a zlib level in 0..9 (0 disables compression)."""
+    value = int(level)
+    if not 0 <= value <= 9:
+        raise ValueError("netcdf deflate level must be an integer in 0..9 (0 disables compression)")
+    return value
+
+
+def map_chunks(dims: tuple[str, ...], sizes: dict[str, int]) -> tuple[int, ...] | None:
+    """One HDF5 chunk per horizontal (y, x) map for time/level-indexed fields.
+
+    Plotting and downstream models read one time/level map at a time; map
+    chunks decompress only that map.  The C++ writer uses the same rule.
+    """
+    if len(dims) < 3 or dims[-2:] != ("y", "x"):
+        return None
+    ny, nx = max(1, sizes[dims[-2]]), max(1, sizes[dims[-1]])
+    if ny * nx * 8 > MAX_MAP_CHUNK_BYTES:
+        return None
+    return (*([1] * (len(dims) - 2)), ny, nx)
+
+
 def write_local_meteorology(
-    path: str | Path, met: LocalMeteorology, *, prefer_netcdf: bool = True
+    path: str | Path,
+    met: LocalMeteorology,
+    *,
+    prefer_netcdf: bool = True,
+    deflate_level: int = DEFAULT_NETCDF_DEFLATE_LEVEL,
 ) -> str:
-    """Write a SpritzMet local meteorology product as NetCDF-CF or JSON fallback."""
+    """Write a SpritzMet local meteorology product as NetCDF-CF or JSON fallback.
+
+    ``deflate_level`` is the zlib level of every NetCDF variable (0 disables
+    compression).  Downscaled wind is close to incompressible (about 0.77 of
+    its raw size at level 4), so level 0 writes large products tens of
+    times faster at the cost of larger files.
+    """
+    deflate_level = validate_deflate_level(deflate_level)
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    payload = met.to_payload()
     if prefer_netcdf and netcdf_available():
         from netCDF4 import Dataset  # type: ignore
 
-        with Dataset(out, "w") as ds:
-            u4, v4 = met.wind_4d
-            precipitation3 = met.precipitation_3d
-            wind_10m = met.wind_10m_3d
-            temperature_2m = met.temperature_2m_3d
-            relative_humidity_2m = met.relative_humidity_2m_3d
-            ntime, nz, ny, nx = u4.shape
-            LOGGER.info(
-                "SpritzMet: writing NetCDF-CF local meteorology path=%s wind_shape=%s precipitation_shape=%s",
-                out,
-                u4.shape,
-                precipitation3.shape,
-            )
-            if precipitation3.shape != (ntime, ny, nx):
-                raise ValueError(
-                    f"precipitation_rate shape {precipitation3.shape} must match wind time/y/x {(ntime, ny, nx)}"
-                )
-            ds.createDimension("time", ntime)
-            ds.createDimension("z", nz)
-            ds.createDimension("y", ny)
-            ds.createDimension("x", nx)
-            ds.Conventions = "CF-1.8"
-            ds.title = "Spritz SpritzMet high-resolution meteorology field"
-            ds.history = "Created by SpritzWRF -> SpritzMet use case pipeline"
-            ds.source = met.source
-            ds.center_latitude = float(met.center_lat)
-            ds.center_longitude = float(met.center_lon)
-            for key, value in (met.downscaling_metadata or {}).items():
-                setattr(ds, f"spritzmet_{key}", _netcdf_attribute_value(value))
-            time_datetimes = [iso_utc(value) for value in (met.valid_datetimes_utc or [])]
-            time_datetimes = [value for value in time_datetimes if value]
-            if not time_datetimes and met.valid_datetime_utc:
-                parsed = iso_utc(met.valid_datetime_utc) or str(met.valid_datetime_utc)
-                ds.valid_datetime_utc = parsed
-                time_datetimes = [parsed]
-            write_cf_time_coordinate(ds, time_datetimes or None)
-            z = ds.createVariable("z", "f8", ("z",))
-            z_levels = met.z_levels_m
-            if z_levels is None:
-                z.long_name = "vertical level index"
-                z.units = "1"
-                z[:] = np.arange(nz, dtype=float)
-            else:
-                level_kind = str((met.downscaling_metadata or {}).get("level_meters_kind", "height_above_ground"))
-                z.standard_name = "altitude" if level_kind == "height_above_sea_level" else "height"
-                z.long_name = (
-                    "height above mean sea level"
-                    if level_kind == "height_above_sea_level"
-                    else "height above local ground"
-                )
-                z.units = "m"
-                z[:] = np.asarray(z_levels, dtype=float)
-            z.axis = "Z"
-            z.positive = "up"
-            variables = [
-                ("x", met.x[0], ("x",), "m", "local projection x coordinate"),
-                ("y", met.y[:, 0], ("y",), "m", "local projection y coordinate"),
-                ("latitude", met.latitude, ("y", "x"), "degrees_north", "latitude"),
-                ("longitude", met.longitude, ("y", "x"), "degrees_east", "longitude"),
-                ("eastward_wind", u4, ("time", "z", "y", "x"), "m s-1", "eastward wind"),
-                ("northward_wind", v4, ("time", "z", "y", "x"), "m s-1", "northward wind"),
-                (
-                    "precipitation_rate",
-                    precipitation3,
-                    ("time", "y", "x"),
-                    "mm h-1",
-                    "precipitation rate",
-                ),
-                ("wind_speed", met.wind_speed, ("time", "z", "y", "x"), "m s-1", "wind speed"),
-                (
-                    "wind_from_direction",
-                    met.wind_from_direction,
-                    ("time", "z", "y", "x"),
-                    "degree",
-                    "wind direction from which blowing",
-                ),
-            ]
-            if wind_10m is not None:
-                u10m, v10m = wind_10m
-                variables.extend(
-                    [
-                        ("U10M", u10m, ("time", "y", "x"), "m s-1", "diagnostic 10 m eastward wind"),
-                        ("V10M", v10m, ("time", "y", "x"), "m s-1", "diagnostic 10 m northward wind"),
-                        (
-                            "wind_speed_10m",
-                            met.wind_speed_10m,
-                            ("time", "y", "x"),
-                            "m s-1",
-                            "diagnostic 10 m wind speed",
-                        ),
-                        (
-                            "wind_from_direction_10m",
-                            met.wind_from_direction_10m,
-                            ("time", "y", "x"),
-                            "degree",
-                            "diagnostic 10 m wind direction from which blowing",
-                        ),
-                    ]
-                )
-            if temperature_2m is not None:
-                variables.append(
-                    (
-                        "temperature_2m_c",
-                        temperature_2m,
-                        ("time", "y", "x"),
-                        "degree_Celsius",
-                        "2 m air temperature",
-                    )
-                )
-            if relative_humidity_2m is not None:
-                variables.append(
-                    (
-                        "relative_humidity_2m",
-                        np.clip(relative_humidity_2m, 0.0, 1.0),
-                        ("time", "y", "x"),
-                        "1",
-                        "2 m relative humidity rate",
-                    )
-                )
-            for name, values, dims, units, long_name in variables:
-                var = ds.createVariable(name, "f8", dims, zlib=True)
-                var.long_name = long_name
-                if name == "x":
-                    annotate_local_x(var)
-                    var.long_name = long_name
-                elif name == "y":
-                    annotate_local_y(var)
-                    var.long_name = long_name
-                elif name == "latitude":
-                    annotate_latitude(var)
-                elif name == "longitude":
-                    annotate_longitude(var)
-                else:
-                    var.units = units
-                    set_spatiotemporal_coordinates(var, dims)
-                var[:] = np.asarray(values, dtype=float)
+        # Write to a temporary file and rename (as sprtzpp does) so a failed
+        # checkpoint never corrupts the previously persisted product.
+        tmp = out.with_name(out.name + ".tmp")
+        try:
+            _write_local_meteorology_netcdf(Dataset, tmp, met, deflate_level)
+            os.replace(tmp, out)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         return "NetCDF-CF"
     LOGGER.info("SpritzMet: writing JSON local meteorology path=%s", out)
-    write_json(out, payload)
+    write_json(out, met.to_payload())
     return "json"
 
+
+
+def append_local_meteorology(path: str | Path, met: LocalMeteorology, *, start: int, source: str | None = None) -> bool:
+    """Append time frames to a SpritzMet NetCDF-CF product in place.
+
+    ``met`` holds only the new frames and ``start`` is the number of frames
+    already in the file.  Checkpointed workflows use this so the total I/O is
+    O(frames) instead of rewriting the whole product at every checkpoint.
+    The appended values, time coordinate and ``source`` attribute are
+    identical to a full :func:`write_local_meteorology` of all frames.
+
+    Returns ``False`` without modifying the file when appending is not
+    possible (no netCDF4, missing file, fixed-size time, mismatched grid,
+    variables or time convention); the caller then rewrites the product.
+    """
+    if not netcdf_available():
+        return False
+    out = Path(path)
+    if not out.exists():
+        return False
+    from netCDF4 import Dataset  # type: ignore
+
+    u4, _v4 = met.wind_4d
+    ntime, nz, ny, nx = u4.shape
+    variables = [item for item in _local_meteorology_variables(met) if item[2][0] == "time"]
+    datetimes = [parse_utc_datetime(iso_utc(value)) for value in (met.valid_datetimes_utc or [])]
+    with Dataset(out, "a") as ds:
+        # Step 1: validate everything before touching the file.
+        time_dim = ds.dimensions.get("time")
+        if time_dim is None or not time_dim.isunlimited() or len(time_dim) != start:
+            return False
+        if tuple(len(ds.dimensions[name]) for name in ("z", "y", "x")) != (nz, ny, nx):
+            return False
+        file_fields = {
+            name for name, var in ds.variables.items()
+            if var.dimensions[:1] == ("time",) and name not in ("time", "time_datetime")
+        }
+        if file_fields != {name for name, *_rest in variables} or "valid_datetime_utc" in ds.ncattrs():
+            return False
+        has_datetimes = "time_datetime" in ds.variables
+        if has_datetimes != bool(datetimes) or (datetimes and (len(datetimes) != ntime or None in datetimes)):
+            return False
+        # Step 2: time coordinate, relative to the first stored datetime as in
+        # write_cf_time_coordinate.
+        stop = start + ntime
+        if has_datetimes:
+            base = parse_utc_datetime(str(ds.variables["time_datetime"][0]))
+            if base is None:
+                return False
+            ds.variables["time"][start:stop] = np.asarray(
+                [(value - base).total_seconds() for value in datetimes], dtype=float
+            )
+            ds.variables["time_datetime"][start:stop] = np.asarray(
+                [value.isoformat(timespec="seconds").replace("+00:00", "Z") for value in datetimes], dtype=object
+            )
+        else:
+            ds.variables["time"][start:stop] = np.arange(start, stop, dtype=float)
+        # Step 3: data slabs and the cumulative source attribute.
+        for name, values, _dims, _units, _long_name in variables:
+            ds.variables[name][start:stop] = np.asarray(values, dtype=float)
+        if source is not None:
+            ds.source = source
+    LOGGER.info("SpritzMet: appended %d time frame(s) to %s (now %d)", ntime, out, stop)
+    return True
+
+
+def _local_meteorology_variables(met: LocalMeteorology) -> list[tuple[str, Any, tuple[str, ...], str, str]]:
+    """Variables of the SpritzMet NetCDF-CF product: (name, values, dims, units, long_name)."""
+    u4, v4 = met.wind_4d
+    precipitation3 = met.precipitation_3d
+    wind_10m = met.wind_10m_3d
+    temperature_2m = met.temperature_2m_3d
+    relative_humidity_2m = met.relative_humidity_2m_3d
+    variables = [
+        ("x", met.x[0], ("x",), "m", "local projection x coordinate"),
+        ("y", met.y[:, 0], ("y",), "m", "local projection y coordinate"),
+        ("latitude", met.latitude, ("y", "x"), "degrees_north", "latitude"),
+        ("longitude", met.longitude, ("y", "x"), "degrees_east", "longitude"),
+        ("eastward_wind", u4, ("time", "z", "y", "x"), "m s-1", "eastward wind"),
+        ("northward_wind", v4, ("time", "z", "y", "x"), "m s-1", "northward wind"),
+        (
+            "precipitation_rate",
+            precipitation3,
+            ("time", "y", "x"),
+            "mm h-1",
+            "precipitation rate",
+        ),
+        ("wind_speed", met.wind_speed, ("time", "z", "y", "x"), "m s-1", "wind speed"),
+        (
+            "wind_from_direction",
+            met.wind_from_direction,
+            ("time", "z", "y", "x"),
+            "degree",
+            "wind direction from which blowing",
+        ),
+    ]
+    if wind_10m is not None:
+        u10m, v10m = wind_10m
+        variables.extend(
+            [
+                ("U10M", u10m, ("time", "y", "x"), "m s-1", "diagnostic 10 m eastward wind"),
+                ("V10M", v10m, ("time", "y", "x"), "m s-1", "diagnostic 10 m northward wind"),
+                (
+                    "wind_speed_10m",
+                    met.wind_speed_10m,
+                    ("time", "y", "x"),
+                    "m s-1",
+                    "diagnostic 10 m wind speed",
+                ),
+                (
+                    "wind_from_direction_10m",
+                    met.wind_from_direction_10m,
+                    ("time", "y", "x"),
+                    "degree",
+                    "diagnostic 10 m wind direction from which blowing",
+                ),
+            ]
+        )
+    if temperature_2m is not None:
+        variables.append(
+            (
+                "temperature_2m_c",
+                temperature_2m,
+                ("time", "y", "x"),
+                "degree_Celsius",
+                "2 m air temperature",
+            )
+        )
+    if relative_humidity_2m is not None:
+        variables.append(
+            (
+                "relative_humidity_2m",
+                np.clip(relative_humidity_2m, 0.0, 1.0),
+                ("time", "y", "x"),
+                "1",
+                "2 m relative humidity rate",
+            )
+        )
+    return variables
+
+
+def _write_local_meteorology_netcdf(Dataset: Any, out: Path, met: LocalMeteorology, deflate_level: int) -> None:
+    with Dataset(out, "w") as ds:
+        u4, v4 = met.wind_4d
+        precipitation3 = met.precipitation_3d
+        ntime, nz, ny, nx = u4.shape
+        LOGGER.info(
+            "SpritzMet: writing NetCDF-CF local meteorology path=%s wind_shape=%s precipitation_shape=%s",
+            out,
+            u4.shape,
+            precipitation3.shape,
+        )
+        if precipitation3.shape != (ntime, ny, nx):
+            raise ValueError(
+                f"precipitation_rate shape {precipitation3.shape} must match wind time/y/x {(ntime, ny, nx)}"
+            )
+        # Unlimited time so checkpoints can append frames (append_local_meteorology).
+        ds.createDimension("time", None)
+        ds.createDimension("z", nz)
+        ds.createDimension("y", ny)
+        ds.createDimension("x", nx)
+        ds.Conventions = "CF-1.8"
+        ds.title = "Spritz SpritzMet high-resolution meteorology field"
+        ds.history = "Created by SpritzWRF -> SpritzMet use case pipeline"
+        ds.source = met.source
+        ds.center_latitude = float(met.center_lat)
+        ds.center_longitude = float(met.center_lon)
+        for key, value in (met.downscaling_metadata or {}).items():
+            setattr(ds, f"spritzmet_{key}", _netcdf_attribute_value(value))
+        time_datetimes = [iso_utc(value) for value in (met.valid_datetimes_utc or [])]
+        time_datetimes = [value for value in time_datetimes if value]
+        if not time_datetimes and met.valid_datetime_utc:
+            parsed = iso_utc(met.valid_datetime_utc) or str(met.valid_datetime_utc)
+            ds.valid_datetime_utc = parsed
+            time_datetimes = [parsed]
+        write_cf_time_coordinate(ds, time_datetimes or None, ntime=ntime)
+        z = ds.createVariable("z", "f8", ("z",))
+        z_levels = met.z_levels_m
+        if z_levels is None:
+            z.long_name = "vertical level index"
+            z.units = "1"
+            z[:] = np.arange(nz, dtype=float)
+        else:
+            level_kind = str((met.downscaling_metadata or {}).get("level_meters_kind", "height_above_ground"))
+            z.standard_name = "altitude" if level_kind == "height_above_sea_level" else "height"
+            z.long_name = (
+                "height above mean sea level"
+                if level_kind == "height_above_sea_level"
+                else "height above local ground"
+            )
+            z.units = "m"
+            z[:] = np.asarray(z_levels, dtype=float)
+        z.axis = "Z"
+        z.positive = "up"
+        variables = _local_meteorology_variables(met)
+        dim_sizes = {"time": ntime, "z": nz, "y": ny, "x": nx}
+        for name, values, dims, units, long_name in variables:
+            var = ds.createVariable(
+                name,
+                "f8",
+                dims,
+                zlib=deflate_level > 0,
+                complevel=max(deflate_level, 1),
+                chunksizes=map_chunks(tuple(dims), dim_sizes),
+            )
+            var.long_name = long_name
+            if name == "x":
+                annotate_local_x(var)
+                var.long_name = long_name
+            elif name == "y":
+                annotate_local_y(var)
+                var.long_name = long_name
+            elif name == "latitude":
+                annotate_latitude(var)
+            elif name == "longitude":
+                annotate_longitude(var)
+            else:
+                var.units = units
+                set_spatiotemporal_coordinates(var, dims)
+            var[0 : ntime if dims[0] == "time" else None] = np.asarray(values, dtype=float)
 
 def _calmet_record(handle: Any, payload: bytes, endian: str) -> None:
     marker = struct.pack(f"{endian}i", len(payload))

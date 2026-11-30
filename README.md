@@ -132,6 +132,7 @@ See `docs/firefront.md`, `docs/firefront_numerical.md`, `docs/firefront_spotting
 | `docs/migration_notes.md` | Migration notes for compatible workflows. |
 | `docs/usecases.md` | Index of runnable use-case templates. |
 | `docs/sprtzpp.md` | C++17 implementation: build, CLI, MPI/OpenMP/CUDA model, parity gate, benchmarks. |
+| `docs/performance.md` | Measured Python/C++ performance, parallel scaling on four hosts, bottlenecks, tuning, and how to reproduce (`tools/sprtz_parallel_benchmark.py`). |
 
 ## Recommended Reading Paths
 
@@ -319,7 +320,7 @@ spritzpost --input output/concentration.csv --output output/post.json
 
 ## Input/output policy
 
-MPI parallel execution is available through the optional `mpi4py` extra for SpritzMet diagnostic grids, WRF-to-local-grid downscaling, and the Gaussian and particle backends. See `docs/parallelization.md` for the detailed schema and `docs/parallel_mpi.md` for command examples.
+MPI parallel execution is available through the optional `mpi4py` extra for SpritzMet diagnostic grids, WRF-to-local-grid downscaling, and the Gaussian and particle backends. See `docs/parallelization.md` for the detailed schema and `docs/parallel_mpi.md` for command examples. WRF downscaling is scheduled over time frames by MPI ranks, worker processes, or OpenMP threads, with results identical to serial runs; see `docs/performance.md` for measured scaling.
 
 The suite accepts a shared JSON configuration model and tolerant Fortran-style `.inp` control files. New module interoperability prefers NetCDF-CF. CSV, clean-room CALPUFF-style concentration binary exports, and legacy text outputs are retained for migration and comparison workflows. See `docs/io_compatibility.md` and `docs/spritzwrf_spritzmet.md`.
 
@@ -351,7 +352,7 @@ src/sprtzpp/         C++17 implementation (CMake, MPI/OpenMP/CUDA)
 tests/               pytest suite
 examples/            coherent JSON, legacy, raster examples
 docs/                architecture, SpritzWRF/SpritzMet, I/O, validation, production, visualization notes
-tools/               developer tools (plotter, sprtzpp parity/compare/report)
+tools/               developer tools (plotter, sprtzpp parity/compare/report, parallel benchmark)
 .github/workflows/   CI/CD: Python tests, C++ build/parity, releases
 ```
 

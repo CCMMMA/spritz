@@ -5,9 +5,14 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
+
+concurrency:
+  group: cpp-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   linux:
@@ -34,8 +39,21 @@ jobs:
           SPRTZPP_BIN: ${{ github.workspace }}/build/sprtzpp/sprtzpp
         run: |
           python -m pip install -U pip
-          python -m pip install -e ".[dev,netcdf]"
+          python -m pip install -e ".[dev,netcdf,mpi]"
           python -m pytest -q tests/test_sprtzpp_parity.py
+      - name: Parallel equivalence (OpenMP frames/rows, MPI frames/rows, hybrid, abort-on-error)
+        env:
+          SPRTZPP_BIN: ${{ github.workspace }}/build/sprtzpp/sprtzpp
+        run: python -m pytest -q tests/test_parallel_equivalence.py
+      - name: Parallel benchmark Python vs C++ (small synthetic WRF)
+        run: |
+          python tools/sprtz_parallel_benchmark.py --output-dir "${RUNNER_TEMP}/bench" \
+            --hours 4 --nx 61 --ny 51 --workers 2 --ranks 2 --sprtzpp build/sprtzpp/sprtzpp --plot
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sprtzpp-parallel-benchmark
+          path: ${{ runner.temp }}/bench/benchmark.*
       - name: MPI smoke (2 ranks, serial-equivalent output)
         run: |
           ./build/sprtzpp/sprtzpp run examples/minimal.json --output-dir /tmp/sprtzpp_serial --interchange netcdf
@@ -54,6 +72,37 @@ jobs:
           cmake --preset minimal
           cmake --build --preset minimal -j 4
           ctest --preset minimal
+
+  sanitizers:
+    name: sprtzpp ASan + UBSan (OpenMP + NetCDF)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ libnetcdf-dev
+      - name: Configure and build with sanitizers
+        run: |
+          cmake -S src/sprtzpp -B build/asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSPRTZPP_ENABLE_MPI=OFF \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+          cmake --build build/asan -j 4
+      - name: ctest
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: ctest --test-dir build/asan --output-on-failure
+      - name: Threaded SpritzMet workflow under sanitizers
+        env:
+          SPRTZPP_BIN: ${{ github.workspace }}/build/asan/sprtzpp
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+        run: |
+          python -m pip install -U pip
+          python -m pip install -e ".[dev,netcdf]"
+          python -m pytest -q tests/test_parallel_equivalence.py -k "sprtzpp and (serial or omp4)"
 
   macos:
     name: sprtzpp macOS (OpenMP + NetCDF)

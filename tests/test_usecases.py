@@ -1388,6 +1388,7 @@ def test_spritzmet_reuses_projected_idw_plan(monkeypatch: pytest.MonkeyPatch) ->
         return original(*args, **kwargs)
 
     monkeypatch.setattr(spritzmet, "_idw_neighbour_plan_from_points", counted_plan)
+    spritzmet.clear_idw_plan_cache()
 
     met = spritzmet.downscale_wrf_to_local_grid(
         wrf,
@@ -1812,6 +1813,35 @@ def test_sailing_forecast_small_grid(tmp_path: Path) -> None:
     assert result["time_resolution_s"] == 600.0
     assert result["vertical_resolution_m"] == 10.0
     assert len(result["height_m"]) == 3
+
+
+def test_sailing_forecast_json_modes_keep_netcdf_values(tmp_path: Path) -> None:
+    pytest.importorskip("netCDF4")
+    from netCDF4 import Dataset  # type: ignore
+
+    request = SailingForecastRequest(
+        initialization_date=date(2026, 6, 1),
+        outlook_h=0.5,
+        bbox=parse_bbox("14.20,40.72,14.21,40.73"),
+        horizontal_resolution_m=250.0,
+        vertical_resolution_m=10.0,
+        time_resolution_s=600.0,
+        top_altitude_m=30.0,
+    )
+    embedded = build_sailing_forecast(request, tmp_path / "always.json", json_arrays="always")
+    manifest = build_sailing_forecast(request, tmp_path / "never.json", json_arrays="never")
+    assert embedded["arrays"] == "json" and manifest["arrays"] == "netcdf"
+    assert "eastward_wind" in embedded and "eastward_wind" not in manifest
+    assert manifest["shape"] == [len(manifest["valid_time_s"]), len(manifest["height_m"]),
+                                 len(manifest["latitude"]), len(manifest["longitude"])]
+    assert manifest["summary"]["wind_speed"]["max"] >= manifest["summary"]["wind_speed"]["min"]
+    with Dataset(manifest["netcdf_path"]) as a, Dataset(embedded["netcdf_path"]) as b:
+        for name in ("eastward_wind", "northward_wind", "wind_speed", "wind_from_direction", "gust_speed"):
+            assert np.array_equal(a[name][:], b[name][:])
+        # The embedded JSON arrays are the NetCDF values (same rounding).
+        assert np.array_equal(np.asarray(embedded["eastward_wind"]), b["eastward_wind"][:])
+    with pytest.raises(ValueError):
+        build_sailing_forecast(request, tmp_path / "bad.json", json_arrays="sometimes")
 
 
 def test_sailing_forecast_run_entrypoint(tmp_path: Path) -> None:

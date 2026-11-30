@@ -1,0 +1,128 @@
+{
+  "host": "wn01.e4.cluster",
+  "machine": "x86_64",
+  "system": "Linux-4.18.0-553.104.1.el8_10.x86_64-x86_64-with-glibc2.28",
+  "cpu_count": 32,
+  "python": "3.12.16",
+  "grid": {
+    "nx": 241,
+    "ny": 201,
+    "dx_m": 250.0,
+    "hours": 24,
+    "wrf_nx": 80,
+    "wrf_ny": 80
+  },
+  "results": [
+    {
+      "label": "python-serial-r1-w1",
+      "implementation": "python",
+      "mode": "serial",
+      "ranks": 1,
+      "workers": 1,
+      "seconds": 14.090016856789589,
+      "exit_code": 0,
+      "speedup": 1.0,
+      "parity": "reference"
+    },
+    {
+      "label": "python-processes-r1-w16",
+      "implementation": "python",
+      "mode": "processes",
+      "ranks": 1,
+      "workers": 16,
+      "seconds": 10.563871558755636,
+      "exit_code": 0,
+      "speedup": 1.3337928976532647,
+      "parity": "ok"
+    },
+    {
+      "label": "python-threads-r1-w16",
+      "implementation": "python",
+      "mode": "threads",
+      "ranks": 1,
+      "workers": 16,
+      "seconds": 11.97233922407031,
+      "exit_code": 0,
+      "speedup": 1.1768808578746,
+      "parity": "ok"
+    },
+    {
+      "label": "python-mpi-frames-r4-w1",
+      "implementation": "python",
+      "mode": "mpi-frames",
+      "ranks": 4,
+      "workers": 1,
+      "seconds": 11.187350012362003,
+      "exit_code": 0,
+      "speedup": 1.2594597327535246,
+      "parity": "ok"
+    },
+    {
+      "label": "python-mpi-rows-r4-w1",
+      "implementation": "python",
+      "mode": "mpi-rows",
+      "ranks": 4,
+      "workers": 1,
+      "seconds": 13.077400460839272,
+      "exit_code": 0,
+      "speedup": 1.0774325447157966,
+      "parity": "ok"
+    },
+    {
+      "label": "cpp-serial-r1-w1",
+      "implementation": "cpp",
+      "mode": "serial",
+      "ranks": 1,
+      "workers": 1,
+      "seconds": 9.81672926992178,
+      "exit_code": 0,
+      "speedup": 1.4353066555437215,
+      "parity": "ok"
+    },
+    {
+      "label": "cpp-openmp-r1-w16",
+      "implementation": "cpp",
+      "mode": "openmp",
+      "ranks": 1,
+      "workers": 16,
+      "seconds": 7.9670773930847645,
+      "exit_code": 0,
+      "speedup": 1.7685301851114679,
+      "parity": "ok"
+    },
+    {
+      "label": "cpp-mpi-frames-r4-w1",
+      "implementation": "cpp",
+      "mode": "mpi-frames",
+      "ranks": 4,
+      "workers": 1,
+      "seconds": 8.824161227792501,
+      "exit_code": 0,
+      "speedup": 1.5967542402117263,
+      "parity": "ok"
+    },
+    {
+      "label": "cpp-mpi-rows-r4-w1",
+      "implementation": "cpp",
+      "mode": "mpi-rows",
+      "ranks": 4,
+      "workers": 1,
+      "seconds": 10.41194512695074,
+      "exit_code": 0,
+      "speedup": 1.3532550051880665,
+      "parity": "ok"
+    },
+    {
+      "label": "cpp-hybrid-r4-w4",
+      "implementation": "cpp",
+      "mode": "hybrid",
+      "ranks": 4,
+      "workers": 4,
+      "seconds": 8.595653038471937,
+      "exit_code": 0,
+      "speedup": 1.6392026055177296,
+      "parity": "ok"
+    }
+  ],
+  "note": "MPI variants re-measured with OMPI_MCA_pml=ob1 OMPI_MCA_btl=self,vader (matrix_ob1); C++ OpenMP 1x16 measured before the frame-worker cap (24 frames >= 16 threads, unaffected)."
+}

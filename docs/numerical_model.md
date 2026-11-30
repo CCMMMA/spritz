@@ -155,6 +155,35 @@ longitude degrees. The same neighbour plan is reused for wind, precipitation,
 diagnostic 10 m fields, 2 m temperature, and 2 m relative humidity so all
 WRF-derived variables use identical horizontal sampling geometry.
 
+![Exact tiled IDW neighbour search](assets/idw_tiled_search.svg)
+
+The neighbour plan is an *exact* k-nearest-neighbour search. Target points are
+processed in tiles of `IDW_CHUNK_POINTS = 1024`. Candidate source nodes are
+those inside the tile bounding box enlarged by
+`IDW_SEARCH_RADIUS_SPACINGS = 4.0` median source spacings. The k smallest
+squared distances are selected and sorted by `(d², source index)`, the same
+deterministic tie order as the binned C++ search. A tile is accepted only if
+every target's k-th neighbour lies within the search radius; otherwise the tile
+is recomputed by brute force (at most `IDW_BRUTE_FORCE_MAX_PAIRS = 4·10⁶`
+distances per block). The plan is therefore identical to the brute-force plan,
+including ties and coincident nodes (`tests/test_spritzmet_idw_plan.py`).
+Plans are cached by a hash of the source and target geometry (LRU of
+`IDW_PLAN_CACHE_SIZE = 8` read-only plans; a mutex-protected cache in C++), so
+an hourly series builds the plan once.
+
+The optional mass-consistency step (Sherman, 1978) minimises horizontal
+divergence with relaxed Jacobi sweeps on each vertical level. Each level
+(plane) is independent within a sweep, so planes are distributed over kernel
+threads (`sprtz.parallel.map_slabs`, NumPy releases the GIL). The per-plane
+arithmetic is unchanged, using in-place operations in the same order on a
+preallocated padded buffer, so threaded results are bit-identical to the
+serial solver.
+
+Parallel execution over time frames, MPI ranks, and threads never changes the
+product: `tests/test_parallel_equivalence.py` compares serial, worker threads,
+worker processes, checkpoint intervals, and MPI `frames`/`rows` runs
+bit-for-bit in Python, and the C++ OpenMP/MPI/hybrid runs within `1e-9`.
+
 When WRF diagnostic `U10M`/`V10M` fields are available, SpritzMet keeps them as
 explicit `time,y,x` diagnostics and may use them to anchor the vertical wind
 profile. `U10M`/`V10M` are treated as wind at 10 m above local ground. For
@@ -231,3 +260,6 @@ applied to both implementations (`AGENTS.md`).
 - Stohl, A., Forster, C., Frank, A., Seibert, P., and Wotawa, G. (2005). Technical note: The Lagrangian particle dispersion model FLEXPART version 6.2. Atmospheric Chemistry and Physics, 5, 2461-2474.
 - Courant, R., Friedrichs, K., and Lewy, H. (1928). Uber die partiellen Differenzengleichungen der mathematischen Physik. Mathematische Annalen, 100, 32-74.
 - LeVeque, R. J. (1997). Wave propagation algorithms for multidimensional hyperbolic systems. Journal of Computational Physics, 131(2), 327-353.
+- Shepard, D. (1968). A two-dimensional interpolation function for irregularly-spaced data. Proceedings of the 1968 23rd ACM National Conference, 517-524.
+- Sherman, C. A. (1978). A mass-consistent model for wind fields over complex terrain. Journal of Applied Meteorology, 17(3), 312-319.
+- Bentley, J. L. (1975). Multidimensional binary search trees used for associative searching. Communications of the ACM, 18(9), 509-517.

@@ -1,0 +1,4 @@
+label,implementation,mode,ranks,workers,seconds,exit_code,speedup,parity
+python-serial-r1-w1,python,serial,1,1,10.000703917001374,0,1.0,reference
+python-processes-r1-w16,python,processes,1,16,2.870152165996842,0,3.4843810845575836,ok
+cpp-openmp-r1-w16,cpp,openmp,1,16,0.8184537920169532,0,12.219020810394415,ok

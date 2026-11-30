@@ -22,7 +22,7 @@ didactic workflows:
 | --- | --- | --- |
 | SpritzWRF (`sprtz.models.spritzwrf`) | `sprtzpp spritzwrf`, used inside `spritzmet-wrf` | Dimension-aware WRF extraction (`time_index`, `level_index`) |
 | SpritzMet stations (`sprtz.models.spritzmet`) | `sprtzpp spritzmet` | OpenMP over grid cells |
-| SpritzMet WRF downscaling (`downscale_wrf_to_local_grid`) | `sprtzpp spritzmet-wrf` | MPI target rows, OpenMP IDW nodes, CUDA IDW apply |
+| SpritzMet WRF downscaling (`downscale_wrf_to_local_grid`) | `sprtzpp spritzmet-wrf` | MPI/OpenMP time frames or MPI target rows, OpenMP IDW nodes, CUDA IDW apply |
 | Spritz Gaussian puff (`sprtz.models.spritz`) | `sprtzpp spritz --backend gaussian` | MPI receptors or grid rows, OpenMP cells, CUDA puff grid |
 | Spritz particles (`sprtz.models.particles`) | `sprtzpp particles` / `--backend particles` | MPI sources (rank partials summed as in Python), OpenMP particle advection |
 | SpritzFire (`sprtz.models.firefront`) | `sprtzpp spritzfire` | MPI realizations, OpenMP or CUDA CA cells |
@@ -172,6 +172,21 @@ build/sprtzpp/sprtzpp spritzmet-wrf --config usecases/01_high_resolution_wind_fi
   --output data/output/high_resolution_wind_field/wind_cpp.nc
 ```
 
+Time-frame parallel runs (results identical to serial):
+
+```bash
+# 12 OpenMP threads over frames, checkpoint every 6 frames (appended)
+OMP_NUM_THREADS=12 build/sprtzpp/sprtzpp spritzmet-wrf --config usecases/01_high_resolution_wind_field/demo/config.json $BBOX \
+  --date 20260621Z0000 --hours 24 --download-dir data/wrf/d03 --output /scratch/wind_cpp.nc \
+  --decomposition frames --checkpoint-interval 6 --netcdf-deflate-level 1
+# 4 ranks x 3 threads
+OMP_NUM_THREADS=3 mpiexec -n 4 build/sprtzpp/sprtzpp spritzmet-wrf ... --parallel mpi
+```
+
+`spritzmet-wrf` options shared with the Python use-case CLI:
+`--decomposition auto|frames|rows`, `--checkpoint-interval N` (default 6,
+0 = final write only), `--netcdf-deflate-level 0..9` (default 4).
+
 Every subcommand accepts `--verbose`, `--threads N` (OpenMP threads per rank)
 and `--gpu-device ID`. Logs use the same timestamped format as the Python
 suite and include elapsed milliseconds, so the wall-clock time of each stage
@@ -203,57 +218,29 @@ can be read from the logs.
   `fire_kernel` (CA step; used only with `fire.rng_mode = "parallel"`, otherwise the
   NumPy-compatible CPU stream is kept). `--gpu-backend auto` falls
   back to the CPU when no device is present, like the Python backend resolver.
-- **I/O.** Rank 0 writes NetCDF atomically (temporary file plus rename). Use
-  case 02 is dominated by zlib/shuffle compression inside HDF5 (about 85% of
-  the profile). The compression settings are kept identical to the Python
-  products for format parity, so dense 3-D products scale less than the
-  compute kernels. Use case 01 shows the same effect. Like Python,
-  `spritzmet-wrf` persists the product after every completed WRF frame (a
-  readable partial file during long runs). Each frame therefore costs one WRF
-  read (about 0.5 s) plus a rewrite of the growing compressed file (up to
-  about 2.6 s at frame 24 of 24), while the downscaling itself takes about
-  70 ms. That is why OpenMP and MPI bring little gain on this case, whereas
-  the compiled kernels remove almost all of Python's compute time.
-
-## Parity Gate
-
-`tools/sprtzpp_compare.py` compares two products, or two folders, for
-dimensions, variables, dtypes, attributes and values, with
-`|a - b| <= atol + rtol * |b|` (default `rtol = atol = 1e-9`; NaN masks must
-match):
-
-```bash
-python tools/sprtzpp_compare.py /tmp/py_out /tmp/cpp_out --json-report parity.json
-python tools/sprtzpp_compare.py py/particles.nc cpp/particles.nc --rtol 0 --atol 0
-```
-
-The tolerance absorbs last-ulp differences between NumPy's SIMD
-transcendental functions and the C library. RNG-driven products (particles,
-fire) are compared bit-exactly on Linux. On macOS rare 1-ulp differences come
-from the libm `log`/`exp` used by the ziggurat tails.
-
-Automated checks:
-
-- `ctest` runs the C++ unit tests: NumPy reference RNG values, datetime/JSON
-  parsing, geodesy, physics and fire operators.
-- `tests/test_sprtzpp_parity.py` runs both implementations on the examples
-  and compares them. It is skipped unless `SPRTZPP_BIN` points to the binary.
-- `tools/sprtzpp_usecase_parity.sh` runs the use cases with Python serial, C++
-  serial, C++ OpenMP, C++ MPI+OpenMP and (with `GPU_BACKEND=cuda`) C++ CUDA.
-  It writes `timings.csv` and `parity.csv`.
-- `tools/sprtzpp_report.py summary` turns those files into the tables and
-  charts below. `tools/sprtzpp_report.py diffmap` draws Python/C++/difference
-  maps.
-- The GitHub Actions workflow `.github/workflows/cpp.yml` builds with and
-  without MPI/OpenMP/NetCDF, compiles the CUDA kernels, runs `ctest`, the
-  parity tests and a 2-rank MPI comparison.
-
-```bash
-SPRTZPP_BIN=build/sprtzpp/sprtzpp MPI_RANKS=4 OMP_THREADS=32 \
-  tools/sprtzpp_usecase_parity.sh data/output/sprtzpp_parity
-python tools/sprtzpp_report.py summary cpu=data/output/sprtzpp_parity \
-  --markdown data/output/sprtzpp_parity/summary.md --chart data/output/sprtzpp_parity/timings.png
-```
+- **Time frames.** `spritzmet-wrf` schedules hourly WRF frames: with
+  `--decomposition frames` (the `auto` default when frames ≥ ranks)
+  each rank owns `min(OMP_NUM_THREADS, ceil(frames / ranks))` frames per batch
+  (Python applies the same cap to worker processes), downscales them with the
+  serial kernel in an OpenMP loop, and sends them to rank 0 (MPI point-to-point,
+  tag 7100). `--decomposition rows` keeps the target-row partition described
+  above. WRF files are read serially because NetCDF-C/HDF5 is not thread-safe.
+  The IDW neighbour plan is cached across frames by exact geometry (a
+  mutex-protected cache of 8 plans, as Python's LRU). See
+  [parallelization.md](parallelization.md#spritzwrf--spritzmet-time-frame-scheduling).
+- **I/O.** Rank 0 writes NetCDF atomically (temporary file plus rename). Map
+  variables are chunked `(1, 1, ny, nx)`, so each streamed write compresses
+  exactly one map. Dense dispersion fields use zlib level 2 and an
+  asynchronous writer (`std::async`, one outstanding frame) that overlaps
+  compression of frame t with the computation of frame t + 1. `spritzmet-wrf`
+  checkpoints every `--checkpoint-interval` frames (default 6, 0 = final only):
+  the first write creates the product, later ones append the new frames to the
+  unlimited `time` dimension (`append_local_meteorology`), so output I/O is
+  O(frames) rather than a rewrite of the growing file. The remaining serial
+  floor is zlib compression in HDF5; `--netcdf-deflate-level 0` removes it at
+  the cost of larger files (see [performance.md](performance.md)).
+- **Failures.** An exception on any rank calls `MPI_Abort`
+  (`Parallel::abort`), so peers never hang in a collective.
 
 ## Results
 
@@ -381,6 +368,12 @@ C++ products rendered with the unchanged Python `tools/plotter.py`:
 | `MPIEXEC="mpiexec --bind-to none"` was run as one command name. | Parity script | The launcher string is split into words. |
 | The opt-in `fire.rng_mode = "parallel"` was not recorded in the product. | C++ | Written as the NetCDF global attribute `rng_mode`. |
 | A single-task `srun` set `SLURM_STEP_NUM_TASKS=1` and the binary called `MPI_Init` outside an MPI launch, which aborted on the cluster. | C++ | MPI is initialised only when a launcher reports more than one rank (`OMPI_COMM_WORLD_SIZE`, `PMI_SIZE`, `PMIX_SIZE`, `MV2_COMM_WORLD_SIZE`, `MPI_LOCALNRANKS`, `SLURM_STEP_NUM_TASKS`) or `SPRTZPP_FORCE_MPI_INIT` is set. |
+| Every checkpoint rewrote the whole growing product (O(N²) I/O, 2.5× the final write for 24 frames with interval 6). | Python and C++ | Unlimited `time`; checkpoints append only new frames (`append_local_meteorology`), falling back to a rewrite if the file does not match. |
+| Default HDF5 chunks spanned eight time steps, so every streamed dense-field write recompressed earlier frames. | Python and C++ | Chunks `(1, 1, ny, nx)`; dense fields at zlib level 2. |
+| A rank-local exception under MPI left the other ranks blocked in a collective until the wall-clock limit. | Python and C++ | `MPIContext.abort` / `Parallel::abort` in the CLI error path (`tests/test_parallel_equivalence.py`). |
+| Python MPI `rows` applied the row-coupled physics (mass consistency, shear) to row slabs, which changed the field (max abs 171) and its metadata. | Python | Rows are gathered before all post-IDW operators, as in C++. |
+| The Python NetCDF writer converted every field to Python lists (`to_payload`) even when writing NetCDF, and wrote in place (a failed checkpoint destroyed the previous one). | Python | Payload built only for JSON; temporary file plus rename as in C++. |
+| With fewer frames than `ranks × OMP_NUM_THREADS`, `spritzmet-wrf` ran frames one at a time and used the threads only inside the kernels: 25.7 s with 32 threads vs 9.8 s serial on the E4 Xeon Gold 5218 node (now 3.7 s). | C++ (Python started idle workers) | Frame workers = `min(threads, ceil(frames / ranks))` in both implementations. |
 | The resolved GPU backend was not logged, so a silent CPU fallback looked like a slow GPU run. | C++ | `GPU backend: requested=... resolved=... device=...` is logged per rank, including the `auto` to CPU fallback. |
 | The MPI fire path used a fixed 4 m/s wind, zero intensity, no snapshots (empty GeoJSON), always NetCDF, and skipped the puff stage of `fire+puff`; under serial fire, every MPI rank wrote the products. | Python, mirrored in C++ | Configured wind, rank-0 intensity, realization-weighted snapshots, interchange honoured, puff stage run, rank-0-only writes. Python MPI and C++ MPI products are bit-identical. |
 

@@ -9,7 +9,17 @@ permissions:
   contents: write
 
 jobs:
+  python-tests:
+    uses: ./.github/workflows/python.yml
+    permissions:
+      contents: read
+  cpp-tests:
+    uses: ./.github/workflows/cpp.yml
+    permissions:
+      contents: read
+
   build:
+    needs: [python-tests, cpp-tests]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

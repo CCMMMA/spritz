@@ -8,6 +8,7 @@ SCRIPTS_DIR="${REPO_ROOT}/scripts"
 DATA_ROOT="${SPRTZ_DATA_ROOT:-${REPO_ROOT}/data}"
 USECASE_NAME="$(basename "${USECASE_DIR}")"
 OUT_DIR="${SPRTZ_OUTPUT_DIR:-${DATA_ROOT}/${USECASE_NAME}}"
+PYTHON="${PYTHON:-python3}"
 FIGURE_DIR="${OUT_DIR}/figures"
 MPLCONFIGDIR="${MPLCONFIGDIR:-${OUT_DIR}/.matplotlib}"
 XDG_CACHE_HOME="${XDG_CACHE_HOME:-${OUT_DIR}/.cache}"
@@ -34,7 +35,7 @@ CONC_PATH="${OUT_DIR}/model/concentration.nc"
 mkdir -p "${OUT_DIR}/model"
 
 log_step "1. Runtime environment diagnostic"
-python3 "${SCRIPTS_DIR}/sprtz_doctor.py"
+"${PYTHON}" "${SCRIPTS_DIR}/sprtz_doctor.py"
 
 log_step "2. Scenario configuration synthesis"
 cat > "${CONFIG_PATH}" <<JSON
@@ -48,18 +49,18 @@ cat > "${CONFIG_PATH}" <<JSON
 JSON
 
 log_step "3. Public configuration validation"
-python3 "${SCRIPTS_DIR}/sprtz.py" validate "${CONFIG_PATH}"
+"${PYTHON}" "${SCRIPTS_DIR}/sprtz.py" validate "${CONFIG_PATH}"
 
 log_step "4. Integrated Sprtz workflow execution"
-python3 "${SCRIPTS_DIR}/sprtz.py" run "${CONFIG_PATH}" --output-dir "${OUT_DIR}/model" --backend gaussian --interchange netcdf --output-interval 3600
+"${PYTHON}" "${SCRIPTS_DIR}/sprtz.py" run "${CONFIG_PATH}" --output-dir "${OUT_DIR}/model" --backend gaussian --interchange netcdf --output-interval 3600
 
 log_step "5. Publication-ready 2-D concentration map"
-MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" "${CONC_PATH}" --output "${FIGURE_DIR}/concentration_map.png" --variable concentration_field --title "Production incident concentration" --dpi 600 --level-index 1 --vector-density 18
+MPLBACKEND=Agg "${PYTHON}" "${REPO_ROOT}/tools/plotter.py" "${CONC_PATH}" --output "${FIGURE_DIR}/concentration_map.png" --variable concentration_field --title "Production incident concentration" --dpi 600 --level-index 1 --vector-density 18
 
 log_step "6. Publication-ready vertical concentration profile"
-MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" profile "${CONC_PATH}" --output "${FIGURE_DIR}/concentration_profile.png" --variable concentration_field --x "${SOURCE_X_M}" --y "${SOURCE_Y_M}" --time-axis seconds --title "Production incident concentration Profile" --config "${CONFIG_PATH}" --dpi 600
+MPLBACKEND=Agg "${PYTHON}" "${REPO_ROOT}/tools/plotter.py" profile "${CONC_PATH}" --output "${FIGURE_DIR}/concentration_profile.png" --variable concentration_field --x "${SOURCE_X_M}" --y "${SOURCE_Y_M}" --time-axis seconds --title "Production incident concentration Profile" --config "${CONFIG_PATH}" --dpi 600
 
 log_step "7. Publication-ready 3-D concentration surface"
-MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" render3d "${CONC_PATH}" --output "${FIGURE_DIR}/concentration_3d.png" --variable concentration_field --title "Production incident concentration 3-D" --config "${CONFIG_PATH}" --dpi 600 --mode surface --view northeast --vertical-exaggeration 3
+MPLBACKEND=Agg "${PYTHON}" "${REPO_ROOT}/tools/plotter.py" render3d "${CONC_PATH}" --output "${FIGURE_DIR}/concentration_3d.png" --variable concentration_field --title "Production incident concentration 3-D" --config "${CONFIG_PATH}" --dpi 600 --mode surface --view northeast --vertical-exaggeration 3
 
 log_step "Pipeline complete: ${OUT_DIR}"

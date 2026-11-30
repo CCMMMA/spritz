@@ -1,6 +1,7 @@
 // Sprtz C++ implementation (sprtzpp) - MIT License, clean-room.
 #include "sprtzpp/netcdf.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
@@ -71,6 +72,14 @@ NcFile NcFile::open(const std::string& path) {
   return f;
 }
 
+NcFile NcFile::open_write(const std::string& path) {
+  NcFile f;
+  check(nc_open(path.c_str(), NC_WRITE, &f.ncid_), "open " + path);
+  f.path_ = path;
+  f.writable_ = true;
+  return f;
+}
+
 void NcFile::close() {
   if (ncid_ >= 0) {
     int id = ncid_;
@@ -89,7 +98,7 @@ int NcFile::def_dim(const std::string& name, std::size_t len) {
   return id;
 }
 
-int NcFile::def_var(const std::string& name, int nc_type, const std::vector<std::string>& dims, bool zlib) {
+int NcFile::def_var(const std::string& name, int nc_type, const std::vector<std::string>& dims, bool zlib, int deflate_level) {
   std::vector<int> ids;
   for (const auto& d : dims) {
     int id;
@@ -98,8 +107,12 @@ int NcFile::def_var(const std::string& name, int nc_type, const std::vector<std:
   }
   int varid;
   check(nc_def_var(ncid_, name.c_str(), nc_type, static_cast<int>(ids.size()), ids.data(), &varid), "def_var " + name);
-  if (zlib && nc_type != NC_STRING) check(nc_def_var_deflate(ncid_, varid, 1, 1, 4), "deflate " + name);
+  if (zlib && nc_type != NC_STRING) check(nc_def_var_deflate(ncid_, varid, 1, 1, deflate_level), "deflate " + name);
   return varid;
+}
+
+void NcFile::def_chunking(int varid, const std::vector<std::size_t>& chunks) {
+  check(nc_def_var_chunking(ncid_, varid, NC_CHUNKED, chunks.data()), "def_var_chunking");
 }
 
 int NcFile::var_id(const std::string& name) const {
@@ -135,6 +148,22 @@ void NcFile::put_strings(int varid, const std::vector<std::string>& values) {
 void NcFile::put_double_slab(int varid, const std::vector<std::size_t>& start, const std::vector<std::size_t>& count,
                              const double* data) {
   check(nc_put_vara_double(ncid_, varid, start.data(), count.data(), data), "put_vara");
+}
+void NcFile::put_strings_slab(int varid, std::size_t start, const std::vector<std::string>& values) {
+  std::vector<const char*> ptrs;
+  for (const auto& s : values) ptrs.push_back(s.c_str());
+  const std::size_t count = values.size();
+  check(nc_put_vara_string(ncid_, varid, &start, &count, ptrs.data()), "put_vara_string");
+}
+
+bool NcFile::dim_unlimited(const std::string& name) const {
+  int id;
+  check(nc_inq_dimid(ncid_, name.c_str(), &id), "dim " + name);
+  int n = 0;
+  check(nc_inq_unlimdims(ncid_, &n, nullptr), "unlimdims");
+  std::vector<int> ids(static_cast<std::size_t>(n));
+  if (n > 0) check(nc_inq_unlimdims(ncid_, &n, ids.data()), "unlimdims");
+  return std::find(ids.begin(), ids.end(), id) != ids.end();
 }
 
 bool NcFile::has_dim(const std::string& name) const {
@@ -325,10 +354,13 @@ NcFile& NcFile::operator=(NcFile&&) noexcept { return *this; }
 [[noreturn]] static void no_nc() { throw DataFormatError("sprtzpp was built without NetCDF support"); }
 NcFile NcFile::create(const std::string&) { no_nc(); }
 NcFile NcFile::open(const std::string&) { no_nc(); }
+NcFile NcFile::open_write(const std::string&) { no_nc(); }
+void NcFile::put_strings_slab(int, std::size_t, const std::vector<std::string>&) { no_nc(); }
+bool NcFile::dim_unlimited(const std::string&) const { return false; }
 void NcFile::close() {}
 void NcFile::sync() {}
 int NcFile::def_dim(const std::string&, std::size_t) { no_nc(); }
-int NcFile::def_var(const std::string&, int, const std::vector<std::string>&, bool) { no_nc(); }
+int NcFile::def_var(const std::string&, int, const std::vector<std::string>&, bool, int) { no_nc(); }
 int NcFile::var_id(const std::string&) const { return -1; }
 void NcFile::att_text(int, const std::string&, const std::string&) { no_nc(); }
 void NcFile::att_double(int, const std::string&, double) { no_nc(); }
@@ -341,6 +373,7 @@ void NcFile::put_strings(int, const std::vector<std::string>&) { no_nc(); }
 void NcFile::put_double_slab(int, const std::vector<std::size_t>&, const std::vector<std::size_t>&, const double*) { no_nc(); }
 bool NcFile::has_dim(const std::string&) const { return false; }
 std::size_t NcFile::dim_len(const std::string&) const { no_nc(); }
+void NcFile::def_chunking(int, const std::vector<std::size_t>&) { no_nc(); }
 std::vector<std::string> NcFile::var_names() const { return {}; }
 std::vector<std::string> NcFile::dim_names() const { return {}; }
 std::vector<std::string> NcFile::var_dims(const std::string&) const { no_nc(); }

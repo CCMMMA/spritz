@@ -1,0 +1,4 @@
+label,implementation,mode,ranks,workers,seconds,exit_code,speedup,parity
+python-serial-r1-w1,python,serial,1,1,5.857590259984136,0,1.0,reference
+python-mpi-frames-r8-w1,python,mpi-frames,8,1,7.6136243008077145,0,0.7693563575710868,ok
+cpp-mpi-frames-r8-w1,cpp,mpi-frames,8,1,6.3453035689890385,0,0.9231379076347946,ok

@@ -1,0 +1,50 @@
+{
+  "host": "Mac-3.homenet.telecomitalia.it",
+  "machine": "arm64",
+  "system": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+  "cpu_count": 16,
+  "python": "3.14.10",
+  "grid": {
+    "nx": 241,
+    "ny": 201,
+    "dx_m": 250.0,
+    "hours": 24,
+    "wrf_nx": 80,
+    "wrf_ny": 80
+  },
+  "results": [
+    {
+      "label": "python-serial-r1-w1",
+      "implementation": "python",
+      "mode": "serial",
+      "ranks": 1,
+      "workers": 1,
+      "seconds": 9.951895833015442,
+      "exit_code": 0,
+      "speedup": 1.0,
+      "parity": "reference"
+    },
+    {
+      "label": "python-processes-r1-w4",
+      "implementation": "python",
+      "mode": "processes",
+      "ranks": 1,
+      "workers": 4,
+      "seconds": 3.894390790956095,
+      "exit_code": 0,
+      "speedup": 2.5554435513063125,
+      "parity": "ok"
+    },
+    {
+      "label": "cpp-openmp-r1-w4",
+      "implementation": "cpp",
+      "mode": "openmp",
+      "ranks": 1,
+      "workers": 4,
+      "seconds": 1.3783045000163838,
+      "exit_code": 0,
+      "speedup": 7.22038985789943,
+      "parity": "ok"
+    }
+  ]
+}

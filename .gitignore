@@ -219,3 +219,6 @@ __marimo__/
 
 # Application
 data/
+
+# Benchmark data referenced by docs/performance.md (not use-case data)
+!docs/assets/data/

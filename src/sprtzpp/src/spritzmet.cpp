@@ -22,6 +22,8 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <set>
 
@@ -383,6 +385,43 @@ IdwPlan build_idw_plan(const std::vector<double>& sx, const std::vector<double>&
         break;
       }
   }
+  return plan;
+}
+
+// Plans depend only on geometry: hourly WRF frames on the same target grid
+// reuse them (as the Python _IDW_PLAN_CACHE does).  Keys compare the exact
+// projected coordinates, so a hit returns the plan a rebuild would produce.
+struct IdwPlanKey {
+  std::vector<double> sx, sy, dx, dy;
+  double power = 0.0;
+  std::size_t k = 0;
+  bool operator==(const IdwPlanKey& o) const {
+    return power == o.power && k == o.k && sx == o.sx && sy == o.sy && dx == o.dx && dy == o.dy;
+  }
+};
+constexpr std::size_t kIdwPlanCacheSize = 8;
+
+std::shared_ptr<const IdwPlan> cached_idw_plan(const std::vector<double>& sx, const std::vector<double>& sy,
+                                               const std::vector<double>& dx, const std::vector<double>& dy, double power,
+                                               std::size_t k) {
+  static std::mutex mutex;
+  static std::vector<std::pair<IdwPlanKey, std::shared_ptr<const IdwPlan>>> cache;
+  IdwPlanKey key{sx, sy, dx, dy, power, k};
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (std::size_t i = 0; i < cache.size(); ++i)
+      if (cache[i].first == key) {
+        auto hit = cache[i];
+        cache.erase(cache.begin() + static_cast<long>(i));
+        cache.push_back(hit);
+        SPRTZ_LOG_DEBUG("SpritzMet: reusing cached IDW neighbour plan");
+        return hit.second;
+      }
+  }
+  auto plan = std::make_shared<const IdwPlan>(build_idw_plan(sx, sy, dx, dy, power, k));
+  std::lock_guard<std::mutex> lock(mutex);
+  cache.emplace_back(std::move(key), plan);
+  if (cache.size() > kIdwPlanCacheSize) cache.erase(cache.begin());
   return plan;
 }
 
@@ -805,7 +844,8 @@ LocalMeteorology downscale_wrf_to_local_grid(const spritzwrf::WRFField& wrf, con
   }
   std::vector<double> dxs(met.x.begin() + static_cast<long>(rows.start * nx), met.x.begin() + static_cast<long>(rows.stop * nx));
   std::vector<double> dys(met.y.begin() + static_cast<long>(rows.start * nx), met.y.begin() + static_cast<long>(rows.stop * nx));
-  IdwPlan plan = build_idw_plan(sx, sy, dxs, dys, o.power, static_cast<std::size_t>(o.neighbours));
+  std::shared_ptr<const IdwPlan> plan_ptr = cached_idw_plan(sx, sy, dxs, dys, o.power, static_cast<std::size_t>(o.neighbours));
+  const IdwPlan& plan = *plan_ptr;
   const bool use_gpu = gpu.enabled();
   Field u = downscale_stack(wrf.u, src_plane, plan, rows, ny, nx, use_gpu, "eastward_wind");
   Field v = downscale_stack(wrf.v, src_plane, plan, rows, ny, nx, use_gpu, "northward_wind");
@@ -1343,7 +1383,67 @@ Json to_payload(const LocalMeteorology& met) {
 }
 }  // namespace
 
-std::string write_local_meteorology(const std::string& path, const LocalMeteorology& met, bool prefer_netcdf) {
+namespace {
+// Variables of the SpritzMet NetCDF-CF product (Python _local_meteorology_variables).
+struct MetItem {
+  std::string name;
+  std::vector<double> values;
+  std::vector<std::string> dims;
+  std::string units, long_name;
+};
+
+std::vector<MetItem> meteorology_items(const LocalMeteorology& met) {
+  const std::size_t ny = met.ny, nx = met.nx;
+  std::vector<double> xs(met.x.begin(), met.x.begin() + static_cast<long>(nx)), ys(ny);
+  for (std::size_t j = 0; j < ny; ++j) ys[j] = met.y[j * nx];
+  std::vector<MetItem> items = {
+      {"x", xs, {"x"}, "m", "local projection x coordinate"},
+      {"y", ys, {"y"}, "m", "local projection y coordinate"},
+      {"latitude", met.latitude, {"y", "x"}, "degrees_north", "latitude"},
+      {"longitude", met.longitude, {"y", "x"}, "degrees_east", "longitude"},
+      {"eastward_wind", met.u.data, {"time", "z", "y", "x"}, "m s-1", "eastward wind"},
+      {"northward_wind", met.v.data, {"time", "z", "y", "x"}, "m s-1", "northward wind"},
+      {"precipitation_rate", met.precipitation_rate.data, {"time", "y", "x"}, "mm h-1", "precipitation rate"},
+      {"wind_speed", wind_speed(met.u, met.v), {"time", "z", "y", "x"}, "m s-1", "wind speed"},
+      {"wind_from_direction", wind_dir(met.u, met.v), {"time", "z", "y", "x"}, "degree", "wind direction from which blowing"},
+  };
+  if (met.u10m && met.v10m) {
+    items.push_back({"U10M", met.u10m->data, {"time", "y", "x"}, "m s-1", "diagnostic 10 m eastward wind"});
+    items.push_back({"V10M", met.v10m->data, {"time", "y", "x"}, "m s-1", "diagnostic 10 m northward wind"});
+    items.push_back({"wind_speed_10m", wind_speed(*met.u10m, *met.v10m), {"time", "y", "x"}, "m s-1", "diagnostic 10 m wind speed"});
+    items.push_back({"wind_from_direction_10m", wind_dir(*met.u10m, *met.v10m), {"time", "y", "x"}, "degree",
+                     "diagnostic 10 m wind direction from which blowing"});
+  }
+  if (met.temperature_2m_c)
+    items.push_back({"temperature_2m_c", met.temperature_2m_c->data, {"time", "y", "x"}, "degree_Celsius", "2 m air temperature"});
+  if (met.relative_humidity_2m) {
+    std::vector<double> rh = met.relative_humidity_2m->data;
+    for (auto& x : rh) x = clip(x, 0.0, 1.0);
+    items.push_back({"relative_humidity_2m", rh, {"time", "y", "x"}, "1", "2 m relative humidity rate"});
+  }
+  return items;
+}
+
+// Write one item; time-dimensioned items use explicit slab counts because
+// ``time`` is unlimited (nc_put_var would write zero records).
+void put_item(NcFile& f, int var, const MetItem& it, std::size_t start, std::size_t nt, std::size_t nz, std::size_t ny, std::size_t nx) {
+  if (it.dims.front() != "time") {
+    f.put_double(var, it.values);
+    return;
+  }
+  std::vector<std::size_t> st(it.dims.size(), 0), count;
+  st[0] = start;
+  for (const auto& d : it.dims) count.push_back(d == "time" ? nt : d == "z" ? nz : d == "y" ? ny : nx);
+  f.put_double_slab(var, st, count, it.values.data());
+}
+}  // namespace
+
+// Largest (y, x) map stored as one HDF5 chunk (Python MAX_MAP_CHUNK_BYTES).
+constexpr std::size_t kMaxMapChunkBytes = 256ULL * 1024ULL * 1024ULL;
+
+std::string write_local_meteorology(const std::string& path, const LocalMeteorology& met, bool prefer_netcdf, int deflate_level) {
+  if (deflate_level < 0 || deflate_level > 9)
+    throw ConfigurationError("netcdf deflate level must be an integer in 0..9 (0 disables compression)");
   fs::path out(path);
   if (out.has_parent_path()) fs::create_directories(out.parent_path());
   if (!(prefer_netcdf && netcdf_available())) {
@@ -1359,7 +1459,8 @@ std::string write_local_meteorology(const std::string& path, const LocalMeteorol
   std::string tmp = path + ".tmp";
   {
     NcFile f = NcFile::create(tmp);
-    f.def_dim("time", nt);
+    // Unlimited time so checkpoints can append frames (append_local_meteorology).
+    f.def_dim("time", NcFile::kUnlimited);
     f.def_dim("z", nz);
     f.def_dim("y", ny);
     f.def_dim("x", nx);
@@ -1404,41 +1505,17 @@ std::string write_local_meteorology(const std::string& path, const LocalMeteorol
     }
     f.att_text(z, "axis", "Z");
     f.att_text(z, "positive", "up");
-    std::vector<double> xs(met.x.begin(), met.x.begin() + static_cast<long>(nx)), ys(ny);
-    for (std::size_t j = 0; j < ny; ++j) ys[j] = met.y[j * nx];
-    struct Item {
-      std::string name;
-      std::vector<double> values;
-      std::vector<std::string> dims;
-      std::string units, long_name;
-    };
-    std::vector<Item> items = {
-        {"x", xs, {"x"}, "m", "local projection x coordinate"},
-        {"y", ys, {"y"}, "m", "local projection y coordinate"},
-        {"latitude", met.latitude, {"y", "x"}, "degrees_north", "latitude"},
-        {"longitude", met.longitude, {"y", "x"}, "degrees_east", "longitude"},
-        {"eastward_wind", met.u.data, {"time", "z", "y", "x"}, "m s-1", "eastward wind"},
-        {"northward_wind", met.v.data, {"time", "z", "y", "x"}, "m s-1", "northward wind"},
-        {"precipitation_rate", met.precipitation_rate.data, {"time", "y", "x"}, "mm h-1", "precipitation rate"},
-        {"wind_speed", wind_speed(met.u, met.v), {"time", "z", "y", "x"}, "m s-1", "wind speed"},
-        {"wind_from_direction", wind_dir(met.u, met.v), {"time", "z", "y", "x"}, "degree", "wind direction from which blowing"},
-    };
-    if (met.u10m && met.v10m) {
-      items.push_back({"U10M", met.u10m->data, {"time", "y", "x"}, "m s-1", "diagnostic 10 m eastward wind"});
-      items.push_back({"V10M", met.v10m->data, {"time", "y", "x"}, "m s-1", "diagnostic 10 m northward wind"});
-      items.push_back({"wind_speed_10m", wind_speed(*met.u10m, *met.v10m), {"time", "y", "x"}, "m s-1", "diagnostic 10 m wind speed"});
-      items.push_back({"wind_from_direction_10m", wind_dir(*met.u10m, *met.v10m), {"time", "y", "x"}, "degree",
-                       "diagnostic 10 m wind direction from which blowing"});
-    }
-    if (met.temperature_2m_c)
-      items.push_back({"temperature_2m_c", met.temperature_2m_c->data, {"time", "y", "x"}, "degree_Celsius", "2 m air temperature"});
-    if (met.relative_humidity_2m) {
-      std::vector<double> rh = met.relative_humidity_2m->data;
-      for (auto& x : rh) x = clip(x, 0.0, 1.0);
-      items.push_back({"relative_humidity_2m", rh, {"time", "y", "x"}, "1", "2 m relative humidity rate"});
-    }
+    std::vector<MetItem> items = meteorology_items(met);
     for (const auto& it : items) {
-      int var = f.def_var(it.name, nct::DOUBLE, it.dims, true);
+      int var = f.def_var(it.name, nct::DOUBLE, it.dims, deflate_level > 0, std::max(deflate_level, 1));
+      // One chunk per (y, x) map, as Python map_chunks.
+      const std::size_t nd = it.dims.size();
+      if (nd >= 3 && it.dims[nd - 2] == "y" && it.dims[nd - 1] == "x" && ny * nx * 8 <= kMaxMapChunkBytes) {
+        std::vector<std::size_t> chunks(nd, 1);
+        chunks[nd - 2] = std::max<std::size_t>(ny, 1);
+        chunks[nd - 1] = std::max<std::size_t>(nx, 1);
+        f.def_chunking(var, chunks);
+      }
       f.att_text(var, "long_name", it.long_name);
       if (it.name == "x") annotate_local_x(f, var, it.long_name);
       else if (it.name == "y") annotate_local_y(f, var, it.long_name);
@@ -1448,12 +1525,68 @@ std::string write_local_meteorology(const std::string& path, const LocalMeteorol
         f.att_text(var, "units", it.units);
         f.att_text(var, "coordinates", spatiotemporal_coordinates(it.dims));
       }
-      f.put_double(var, it.values);
+      put_item(f, var, it, 0, nt, nz, ny, nx);
     }
     f.close();
   }
   fs::rename(tmp, path);
   return "NetCDF-CF";
+}
+
+bool append_local_meteorology(const std::string& path, const LocalMeteorology& met, std::size_t start, const std::string& source) {
+  if (!netcdf_available() || !fs::exists(path)) return false;
+  const std::size_t nt = met.u.shape[0], nz = met.u.shape[1], ny = met.ny, nx = met.nx;
+  std::vector<MetItem> items = meteorology_items(met);
+  items.erase(std::remove_if(items.begin(), items.end(), [](const MetItem& it) { return it.dims.front() != "time"; }), items.end());
+  std::vector<DateTime> datetimes;
+  bool all_parsed = true;
+  if (met.valid_datetimes_utc)
+    for (const auto& s : *met.valid_datetimes_utc) {
+      auto iso = iso_utc(s);
+      auto dt = iso ? parse_utc_datetime(*iso) : std::nullopt;
+      if (dt) datetimes.push_back(*dt);
+      else all_parsed = false;
+    }
+  NcFile f = NcFile::open_write(path);
+  // Step 1: validate before modifying (same rules as Python).
+  if (!f.has_dim("time") || !f.dim_unlimited("time") || f.dim_len("time") != start) return false;
+  if (f.dim_len("z") != nz || f.dim_len("y") != ny || f.dim_len("x") != nx) return false;
+  std::vector<std::string> file_fields, wanted;
+  for (const auto& name : f.var_names()) {
+    auto dims = f.var_dims(name);
+    if (!dims.empty() && dims.front() == "time" && name != "time" && name != "time_datetime") file_fields.push_back(name);
+  }
+  for (const auto& it : items) wanted.push_back(it.name);
+  std::sort(file_fields.begin(), file_fields.end());
+  std::sort(wanted.begin(), wanted.end());
+  if (file_fields != wanted || f.has_att("", "valid_datetime_utc")) return false;
+  const bool has_datetimes = f.has_var("time_datetime");
+  const bool tail_has = met.valid_datetimes_utc && !met.valid_datetimes_utc->empty();
+  if (has_datetimes != tail_has || (tail_has && (!all_parsed || datetimes.size() != nt))) return false;
+  // Step 2: time coordinate relative to the first stored datetime.
+  const int t = f.var_id("time");
+  std::vector<double> values;
+  if (has_datetimes) {
+    auto first = f.get_strings("time_datetime");
+    auto base = first.empty() ? std::nullopt : parse_utc_datetime(first.front());
+    if (!base) return false;
+    std::vector<std::string> iso;
+    for (const auto& d : datetimes) {
+      values.push_back(static_cast<double>(d.utc_seconds() - base->utc_seconds()) + (d.microsecond - base->microsecond) * 1e-6);
+      iso.push_back(d.iso_utc());
+    }
+    f.put_double_slab(t, {start}, {nt}, values.data());
+    f.put_strings_slab(f.var_id("time_datetime"), start, iso);
+  } else {
+    for (std::size_t i = 0; i < nt; ++i) values.push_back(static_cast<double>(start + i));
+    f.put_double_slab(t, {start}, {nt}, values.data());
+  }
+  // Step 3: data slabs and the cumulative source attribute.
+  for (const auto& it : items) put_item(f, f.var_id(it.name), it, start, nt, nz, ny, nx);
+  f.att_text(-1, "source", source);
+  f.close();
+  SPRTZ_LOG_INFO("SpritzMet: appended %zu time frame(s) to %s (now %zu)", nt, path.c_str(), start + nt);
+  return true;
 }
 
 }  // namespace sprtzpp::spritzmet

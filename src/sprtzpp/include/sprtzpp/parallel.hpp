@@ -30,6 +30,9 @@ class Parallel {
   // mode: serial | auto | mpi.  "auto" enables MPI when launched with >1 rank.
   static void init(int* argc, char*** argv);
   static void finalize();
+  // Terminate every rank (MPI_Abort) when a multi-rank job fails on one rank;
+  // a no-op for serial runs. Peers may be blocked in a collective.
+  static void abort(int code);
   static Parallel& instance();
   void configure(const std::string& mode);
 
@@ -49,6 +52,18 @@ class Parallel {
   void gather_rows(std::vector<double>& full, std::size_t n_rows, std::size_t row_len, Range local) const;
   void bcast(std::vector<double>& values) const;
   void bcast(std::string& text) const;
+  // Point-to-point transfer of variable-length payloads (rank-local frames).
+  void send(const std::vector<double>& values, int dest, int tag) const;
+  void recv(std::vector<double>& values, int source, int tag) const;
+  void send(const std::string& text, int dest, int tag) const;
+  void recv(std::string& text, int source, int tag) const;
+  // Temporarily run rank-local kernels serially (frame decomposition):
+  // returns the previous state, restore it with set_enabled(previous).
+  bool set_enabled(bool enabled) {
+    bool previous = enabled_;
+    enabled_ = enabled && size_ > 1;
+    return previous;
+  }
 
   static int omp_threads();
   static void set_omp_threads(int n);

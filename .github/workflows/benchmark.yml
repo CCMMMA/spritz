@@ -1,0 +1,61 @@
+name: benchmark
+
+# Weekly Python vs C++ parallel scaling benchmark on a synthetic WRF series.
+# Results are uploaded as an artifact; runner timings are indicative only
+# (shared 4-vCPU hosts), see docs/performance.md for reference hardware.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "synthetic WRF hours"
+        default: "8"
+      grid:
+        description: "target grid as NXxNY"
+        default: "161x121"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ libnetcdf-dev libopenmpi-dev openmpi-bin
+      - run: |
+          python -m pip install -U pip
+          python -m pip install -e ".[dev,netcdf,mpi,viz]"
+          cmake -S src/sprtzpp -B build/sprtzpp -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/sprtzpp -j 4
+      - name: Benchmark
+        env:
+          HOURS: ${{ inputs.hours || '8' }}
+          GRID: ${{ inputs.grid || '161x121' }}
+        run: |
+          python tools/sprtz_parallel_benchmark.py --output-dir "${RUNNER_TEMP}/bench" \
+            --hours "${HOURS}" --nx "${GRID%x*}" --ny "${GRID#*x}" --workers 4 --ranks 2 \
+            --sprtzpp build/sprtzpp/sprtzpp --plot
+          {
+            echo "### Parallel benchmark"
+            echo
+            echo '| variant | seconds | speed-up | parity |'
+            echo '|---|---:|---:|---|'
+            python - "${RUNNER_TEMP}/bench/benchmark.csv" <<'PY'
+          import csv, sys
+          for row in csv.DictReader(open(sys.argv[1])):
+              speed = f"{float(row['speedup']):.2f}" if row["speedup"] else "-"
+              sys.stdout.write(f"| {row['label']} | {float(row['seconds']):.2f} | {speed} | {row['parity']} |\n")
+          PY
+          } >> "${GITHUB_STEP_SUMMARY}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parallel-benchmark
+          path: ${{ runner.temp }}/bench/benchmark.*
