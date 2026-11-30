@@ -55,6 +55,10 @@ jobs:
 
   parallel:
     name: Parallel equivalence (MPI + threads + processes)
+    env:
+      # Allow more MPI ranks than runner cores (Open MPI 4 and 5).
+      OMPI_MCA_rmaps_base_oversubscribe: "1"
+      PRTE_MCA_rmaps_default_mapping_policy: ":oversubscribe"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

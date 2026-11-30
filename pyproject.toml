@@ -39,7 +39,7 @@ mlx = ["mlx>=0.20; platform_system=='Darwin' and platform_machine=='arm64'"]
 fire_full = ["sprtz[fire,spotting,firms,buoyancy,mpi,netcdf,viz,geo]"]
 fire_hpc = ["sprtz[fire,spotting,buoyancy,mpi,netcdf]"]
 fire_gpu = ["sprtz[fire,spotting,gpu,netcdf]"]
-dev = ["pytest>=7", "ruff>=0.4", "mypy>=1.8", "build>=1.0", "matplotlib>=3.7"]
+dev = ["pytest>=7", "ruff>=0.4", "mypy>=1.8", "build>=1.0", "matplotlib>=3.7", "requests>=2.31"]
 
 [project.scripts]
 sprtz = "sprtz.cli:main"

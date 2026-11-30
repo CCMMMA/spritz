@@ -148,7 +148,11 @@ def _mpi_launcher(ranks: int) -> list[str] | None:
     if launcher is None or importlib.util.find_spec("mpi4py") is None:
         return None
     version = subprocess.run([launcher, "--version"], capture_output=True, text=True, check=False)
-    flags = ["--oversubscribe"] if "Open MPI" in version.stdout + version.stderr or "OpenRTE" in version.stdout else []
+    banner = (version.stdout + version.stderr).lower()
+    # Open MPI refuses more ranks than detected cores (2 on CI runners) unless
+    # oversubscription is allowed; MPICH and Intel MPI accept it by default.
+    is_open_mpi = any(tag in banner for tag in ("open mpi", "openrte", "open-mpi", "prte"))
+    flags = ["--oversubscribe"] if is_open_mpi else []
     return [launcher, *flags, "-n", str(ranks)]
 
 
