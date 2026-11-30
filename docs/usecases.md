@@ -160,6 +160,15 @@ mpiexec -n $SLURM_NTASKS python usecases/10_backward_plume_origin/demo/step_02_e
 
 See `docs/hpc.md` for full SLURM templates.
 
+## C++ execution of the use cases
+
+Every use case whose numerical stages exist in `sprtzpp` (01, 02, 03, 04, 06,
+07, 09, 10, 11) can run its SpritzMet, dispersion and fire stages with the C++
+binary. Terrain preparation, downloads, plotting and Python-only stages stay in
+Python. `tools/sprtzpp_usecase_parity.sh` runs each case with Python and C++
+(serial, OpenMP, MPI, CUDA), compares the products and records timings. The
+results are summarised in `docs/sprtzpp.md`.
+
 ## References
 
 - Wilson, G., Aruliah, D. A., Brown, C. T., Hong, N. P. C., Davis, M., Guy, R. T., Haddock, S. H. D., Huff, K. D., Mitchell, I. M., Plumbley, M. D., Waugh, B., White, E. P., and Wilson, P. (2014). Best practices for scientific computing. PLOS Biology, 12(1), e1001745. https://doi.org/10.1371/journal.pbio.1001745

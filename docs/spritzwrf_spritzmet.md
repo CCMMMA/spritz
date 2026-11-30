@@ -202,6 +202,17 @@ For station-driven configurations, station records may include
 `precipitation_rate` in `mm h-1`. If no station precipitation is supplied,
 `run.default_precipitation_rate` provides the uniform fallback.
 
+## C++ implementation
+
+`sprtzpp spritzmet-wrf` implements the SpritzWRF -> SpritzMet downscaling
+chain in C++: the same AEQD inverse-distance neighbour plan, diagnostic
+`U10M`/`V10M`, 2 m thermodynamics, deterministic/ai/diffusion modes, station
+residuals, physics operators, log-law profile, 10 m anchoring and below-DEM
+masking. It accepts the use-case `--config` sections and `--date`/`--hours`
+(`YYYYMMDDZhhmm`). DEM and land cover are passed as a NetCDF file written by
+`tools/sprtzpp_terrain_inputs.py`. MPI partitions IDW rows only, so MPI output
+equals serial output. See `docs/sprtzpp.md`.
+
 ## References
 
 - Powers, J. G., Klemp, J. B., Skamarock, W. C., Davis, C. A., Dudhia, J., Gill, D. O., Coen, J. L., Gochis, D. J., Ahmadov, R., Peckham, S. E., Grell, G. A., Michalakes, J., Trahan, S., Benjamin, S. G., Alexander, C. R., Dimego, G. J., Wang, W., Schwartz, C. S., Romine, G. S., Liu, Z., Snyder, C., Chen, F., Barlage, M. J., Yu, W., and Duda, M. G. (2017). The Weather Research and Forecasting Model: overview, system efforts, and future directions. Bulletin of the American Meteorological Society, 98(8), 1717-1737. https://doi.org/10.1175/BAMS-D-15-00308.1

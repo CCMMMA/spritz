@@ -1,0 +1,40 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python sdist and wheel
+        run: |
+          python -m pip install -U pip build
+          python scripts/check_release.py
+          python -m build
+      - name: sprtzpp Linux binary
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ libnetcdf-dev libopenmpi-dev openmpi-bin
+          cmake -S src/sprtzpp -B build/sprtzpp -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/sprtzpp -j 4
+          ctest --test-dir build/sprtzpp --output-on-failure
+          tar -C build/sprtzpp -czf dist/sprtzpp-linux-x86_64.tar.gz sprtzpp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+      - name: GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --generate-notes --verify-tag

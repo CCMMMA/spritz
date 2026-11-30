@@ -102,6 +102,18 @@ The repository implements behavior from first principles and public component
 roles. It does not translate proprietary routines, redistribute proprietary data,
 or claim regulatory equivalence without independent validation.
 
+## C++ Implementation (sprtzpp)
+
+`src/sprtzpp/` holds a clean-room C++17 implementation of SpritzWRF,
+SpritzMet, Spritz Gaussian/particles, SpritzFire and SpritzPost, with the
+`sprtzpp` CLI mirroring the Python console scripts. Both implementations read
+the same configuration and exchange the same NetCDF-CF/JSON/CSV products, so a
+workflow can mix them stage by stage. For example, Python Terrain can feed C++
+SpritzMet, which feeds Python plotting. The Python suite is the reference;
+consistency rules are in `AGENTS.md` and the details are in `docs/sprtzpp.md`.
+
+![Python and C++ implementations](assets/sprtzpp_architecture.svg)
+
 ## References
 
 - Wilson, G., Aruliah, D. A., Brown, C. T., Hong, N. P. C., Davis, M., Guy, R. T., Haddock, S. H. D., Huff, K. D., Mitchell, I. M., Plumbley, M. D., Waugh, B., White, E. P., and Wilson, P. (2014). Best practices for scientific computing. PLOS Biology, 12(1), e1001745. https://doi.org/10.1371/journal.pbio.1001745

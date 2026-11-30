@@ -20,6 +20,10 @@ Key paths:
 - `src/sprtz/` — package source code.
 - `src/sprtz/models/` — model components, including SpritzWRF, SpritzMet, Spritz Gaussian, particle backend, CTGPROC, MakeGeo, Terrain, and visualization.
 - `src/sprtz/io/` — JSON, legacy-style text, and NetCDF-CF I/O helpers.
+- `src/sprtzpp/` — clean-room C++17 implementation (`sprtzpp`) of SpritzWRF,
+  SpritzMet, Spritz Gaussian/particles, SpritzFire and SpritzPost with
+  optional MPI/OpenMP/CUDA; built with CMake, not part of the Python package.
+- `.github/workflows/` — CI/CD for the Python suite and `sprtzpp`.
 - `usecases/` — documented runnable didactic use-case folders. Use cases must not be packaged under `src/sprtz/`.
 - `examples/` — minimal stable examples used by docs and tests.
 - `docs/` — architecture, validation, I/O, MPI, numerical, visualization, use-case, and production-readiness documentation.
@@ -80,6 +84,49 @@ For MPI-related changes, also run when `mpi4py` and an MPI launcher are availabl
 ```bash
 mpiexec -n 2 python -m sprtz run examples/minimal.json --output-dir /tmp/sprtz_smoke_mpi --parallel mpi --interchange json
 ```
+
+For changes under `src/sprtzpp/`, or to any Python behaviour that `sprtzpp`
+implements, also build and run the C++ checks and the parity tests:
+
+```bash
+cmake -S src/sprtzpp -B build/sprtzpp -DCMAKE_BUILD_TYPE=Release
+cmake --build build/sprtzpp -j
+ctest --test-dir build/sprtzpp --output-on-failure
+SPRTZPP_BIN=build/sprtzpp/sprtzpp python -m pytest -q tests/test_sprtzpp_parity.py
+rm -rf build
+```
+
+## Python and C++ implementation consistency
+
+Sprtz has two implementations of the same models: the Python reference suite
+(`src/sprtz/`) and the C++17 implementation (`src/sprtzpp/`). They must stay
+consistent at all times.
+
+- Every change to physics, numerics, defaults, configuration keys, CLI options,
+  NetCDF-CF/JSON/CSV product layout or metadata in a module that exists in both
+  implementations must be made in both, in the same change set. If a feature
+  is intentionally Python-only, document it in `docs/sprtzpp.md`.
+- Configuration files must be interchangeable: the same `config.json`, legacy
+  `.inp` and use-case `--config` sections must be accepted by both, with the
+  same defaults, validation and tolerance of unknown keys.
+- Produced files must be interchangeable: identical dimensions, variable
+  names, dtypes, fill values, units, CF and global attributes (only `history`
+  may differ), and JSON/CSV keys and number formatting.
+- Numerical results must agree within `tools/sprtzpp_compare.py` defaults
+  (`rtol = atol = 1e-9`) for deterministic fields and bit-exactly for seeded
+  RNG products on Linux. Keep NumPy-compatible RNG streams, summation order
+  and float32 promotion rules; do not enable fast-math or FMA contraction.
+- Parallel execution (MPI ranks, OpenMP threads, CUDA devices) must not change
+  results or product layout. Documented exceptions are stochastic ensembles
+  whose streams are split by design (SpritzFire MPI realizations use
+  `seed + rank`): these must be statistically equivalent to serial runs and
+  bit-identical between the Python and C++ MPI paths. Other extensions that
+  change results, such as `fire.rng_mode = "parallel"`, must be opt-in,
+  recorded in NetCDF product metadata and documented.
+- Keep the version single-sourced from `pyproject.toml`.
+- Update `docs/sprtzpp.md`, tests (`src/sprtzpp/tests/`,
+  `tests/test_sprtzpp_parity.py`) and, when a use case is affected,
+  `tools/sprtzpp_usecase_parity.sh` together with the code.
 
 ## Coding standards
 

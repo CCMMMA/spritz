@@ -172,6 +172,18 @@ those fields into the NetCDF-CF local product used by the rest of Spritz.
 
 Terrain is included as `sprtz.models.terrain` and the `terrain` CLI. It provides clean-room terrain resampling and NetCDF-CF/JSON terrain outputs for SpritzMet, MakeGeo, and dispersion workflows.
 
+## Python and C++ interchange
+
+The C++ implementation `sprtzpp` writes the same NetCDF-CF products as the
+Python suite: same dimensions, variables, dtypes, fill values, attributes,
+compression and absolute UTC `time` units, with only `history` differing. JSON
+and CSV fallbacks use the same keys and the shortest round-trip float format.
+Check any pair of products with:
+
+```bash
+python tools/sprtzpp_compare.py python_output/ cpp_output/ --json-report parity.json
+```
+
 ## References
 
 - Rew, R., and Davis, G. (1990). NetCDF: an interface for scientific data access. IEEE Computer Graphics and Applications, 10(4), 76-82. https://doi.org/10.1109/38.56302

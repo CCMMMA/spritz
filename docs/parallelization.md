@@ -234,6 +234,18 @@ The Gaussian backend uses a single collective gather at the end of the concentra
 
 The Gaussian backend is deterministic because each receptor row is computed independently. Floating-point summation order is stable within each receptor, and output ordering is defined by rank partitions. The test suite verifies serial and automatic parallel equivalence for the available implementation.
 
+### Gridded NetCDF output under MPI
+
+When `run.concentration_output` is `grid` or `both` and the output is
+NetCDF-CF, the puff backend streams dense `concentration_field(time,z,y,x)`
+arrays instead of one receptor row per grid cell. Under MPI the grid rows are
+partitioned across ranks. Every cell value is computed independently, so rank
+0 gathers the row blocks in row order and writes a product identical to the
+serial one. Worker ranks never open the writer. Earlier versions fell back to
+the receptor loop under MPI and wrote one table row per grid cell (for example
+1.4 million receptors for a 201 x 201 x 35 grid). `sprtzpp` uses the same
+decomposition.
+
 ## Particle backend schema
 
 The particle backend is implemented in:
@@ -272,6 +284,15 @@ all ranks sum partial totals in the same order
         ▼
 rank 0 writes concentration output
 ```
+
+### Gridded NetCDF output under MPI
+
+With `grid`/`both` NetCDF output, every rank accumulates the dense field
+contributions of its own sources. Rank 0 gathers the rank partials and sums
+them in rank order (`0.0 + rank0 + rank1 + ...`, the same order used for
+receptor totals), then writes the same dense product as a serial run. The
+regression test `tests/test_mpi_dense_output.py` emulates two ranks and
+compares the result with the serial product for both backends.
 
 ### Deterministic random seeding
 
@@ -557,6 +578,20 @@ When adding a new parallelized module:
 6. Add tests for serial equivalence or deterministic behavior.
 7. Document the unit of parallel work: receptors, sources, time steps, tiles, or particles.
 8. Update this file when the schema changes.
+
+## C++ implementation (sprtzpp)
+
+`sprtzpp` maps the same decompositions to native MPI + OpenMP + CUDA:
+SpritzMet target rows over MPI ranks with OpenMP IDW nodes and a CUDA IDW
+kernel, Gaussian receptors/grid rows over ranks with OpenMP cells and a CUDA
+puff-grid kernel, particle sources over ranks with OpenMP advection, and fire
+realizations over ranks with OpenMP or CUDA cellular-automaton sweeps. Results
+do not depend on ranks, threads or device (see `docs/sprtzpp.md` for the
+opt-in `fire.rng_mode = "parallel"` exception and for benchmarks).
+
+```bash
+OMP_NUM_THREADS=8 mpiexec -n 4 build/sprtzpp/sprtzpp run examples/minimal.json --output-dir out_cpp --parallel mpi
+```
 
 ## References
 

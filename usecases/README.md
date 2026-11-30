@@ -11,6 +11,17 @@ python -m pip install -e .[netcdf,viz]
 sprtz doctor --require-netcdf
 ```
 
+## C++ execution
+
+The numerical stages of the use cases can also be run with the C++
+implementation `sprtzpp` (`docs/sprtzpp.md`). To run a use case with both
+implementations, compare the products and time them:
+
+```bash
+cmake -S src/sprtzpp -B build/sprtzpp && cmake --build build/sprtzpp -j
+SPRTZPP_BIN=build/sprtzpp/sprtzpp UCS="uc01 uc02" tools/sprtzpp_usecase_parity.sh data/output/sprtzpp_parity
+```
+
 ## Shared vertical-coordinate convention
 
 WRF/SpritzMet-driven dispersion use cases keep gridded concentration

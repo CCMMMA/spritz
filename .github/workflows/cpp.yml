@@ -1,0 +1,73 @@
+name: cpp
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: sprtzpp Linux (MPI + OpenMP + NetCDF) and Python parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ libnetcdf-dev netcdf-bin libopenmpi-dev openmpi-bin
+      - name: Configure and build
+        run: |
+          cmake -S src/sprtzpp -B build/sprtzpp -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/sprtzpp -j 4
+      - name: ctest
+        run: ctest --test-dir build/sprtzpp --output-on-failure
+      - name: Python parity (bit-level on glibc)
+        env:
+          SPRTZPP_BIN: ${{ github.workspace }}/build/sprtzpp/sprtzpp
+        run: |
+          python -m pip install -U pip
+          python -m pip install -e ".[dev,netcdf]"
+          python -m pytest -q tests/test_sprtzpp_parity.py
+      - name: MPI smoke (2 ranks, serial-equivalent output)
+        run: |
+          ./build/sprtzpp/sprtzpp run examples/minimal.json --output-dir /tmp/sprtzpp_serial --interchange netcdf
+          mpiexec --oversubscribe -n 2 ./build/sprtzpp/sprtzpp run examples/minimal.json --output-dir /tmp/sprtzpp_mpi --interchange netcdf --parallel mpi
+          python tools/sprtzpp_compare.py /tmp/sprtzpp_serial /tmp/sprtzpp_mpi
+      - name: Serial build without MPI/OpenMP/NetCDF
+        run: |
+          cmake -S src/sprtzpp -B build/minimal -DSPRTZPP_ENABLE_MPI=OFF -DSPRTZPP_ENABLE_OPENMP=OFF -DSPRTZPP_ENABLE_NETCDF=OFF
+          cmake --build build/minimal -j 4
+          ctest --test-dir build/minimal --output-on-failure
+
+  macos:
+    name: sprtzpp macOS (OpenMP + NetCDF)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install netcdf libomp cmake
+      - run: |
+          cmake -S src/sprtzpp -B build/sprtzpp -DSPRTZPP_ENABLE_MPI=OFF
+          cmake --build build/sprtzpp -j 4
+          ctest --test-dir build/sprtzpp --output-on-failure
+
+  cuda:
+    name: sprtzpp CUDA compile check
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake g++ libnetcdf-dev
+      - run: |
+          cmake -S src/sprtzpp -B build/cuda -DSPRTZPP_ENABLE_CUDA=ON -DSPRTZPP_ENABLE_MPI=OFF -DSPRTZPP_CUDA_ARCHITECTURES=80
+          cmake --build build/cuda -j 4
+          ./build/cuda/sprtzpp doctor

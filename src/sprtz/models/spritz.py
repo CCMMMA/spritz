@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import csv
 import logging
 from dataclasses import asdict
@@ -795,14 +796,24 @@ def _stream_gaussian_grid_concentrations(
     terrain_fields: dict[str, np.ndarray],
     progress_callback: Callable[[int, float], None] | None,
     gpu_backend: str | None = None,
+    parallel: str = "serial",
 ) -> list[dict[str, float | str]]:
-    """Write gridded Gaussian puff arrays directly to NetCDF-CF."""
+    """Write gridded Gaussian puff arrays directly to NetCDF-CF.
+
+    With MPI, grid rows are partitioned across ranks.  Every cell value is
+    computed independently, so gathering the row blocks on rank 0 reproduces
+    the serial product; only rank 0 opens the NetCDF writer.
+    """
     grid = Grid(**asdict(config.grid))
     field_levels = field_z_levels(config)
-    gpu = get_gpu_context(gpu_backend or str(config.run.get("gpu_backend", "numpy")))
+    ctx = get_mpi_context(parallel)
+    gpu = get_gpu_context(gpu_backend or str(config.run.get("gpu_backend", "numpy")), rank=ctx.rank)
     xp = gpu.xp
-    x2d, y2d = xp.meshgrid(xp.asarray(grid.x), xp.asarray(grid.y))
+    local_rows = ctx.partition(grid.ny)
+    row_start, row_stop = local_rows.start, local_rows.stop
+    x2d, y2d = xp.meshgrid(xp.asarray(grid.x), xp.asarray(grid.y[row_start:row_stop]))
     terrain_m = np.asarray(terrain_fields.get("terrain_m", np.zeros((grid.ny, grid.nx), dtype=float)), dtype=float)
+    local_terrain_m = terrain_m[row_start:row_stop]
     land_cover = terrain_fields.get("land_cover")
     latitude, longitude = _field_lat_lon(config)
     point_receptors = tuple(config.receptors) if concentration_output_mode(config) == "both" else ()
@@ -828,25 +839,28 @@ def _stream_gaussian_grid_concentrations(
     rows: list[dict[str, float | str]] = []
     downwash = bool(config.run.get("stack_tip_downwash", True))
 
-    with DenseConcentrationWriter(
-        output,
-        times=times,
-        x=grid.x,
-        y=grid.y,
-        z=field_levels,
-        point_receptors=point_templates,
-        z_reference=concentration_field_z_reference(config, meteo),
-        latitude=latitude,
-        longitude=longitude,
-        surface_altitude=terrain_m if "terrain_m" in terrain_fields else None,
-        land_cover=land_cover,
-        datetimes=datetimes or None,
-    ) as writer:
+    writer_context: Any = contextlib.nullcontext(None)
+    if ctx.is_root:
+        writer_context = DenseConcentrationWriter(
+            output,
+            times=times,
+            x=grid.x,
+            y=grid.y,
+            z=field_levels,
+            point_receptors=point_templates,
+            z_reference=concentration_field_z_reference(config, meteo),
+            latitude=latitude,
+            longitude=longitude,
+            surface_altitude=terrain_m if "terrain_m" in terrain_fields else None,
+            land_cover=land_cover,
+            datetimes=datetimes or None,
+        )
+    with writer_context as writer:
         for time_index, sample_time in enumerate(times, start=1):
             sample_dt = sample_datetime(config, sample_time)
             firefighter_factor = _firefighters_emission_factor(config, sample_dt)
             storage_xp = np if gpu.backend == "mlx" else xp
-            concentration = storage_xp.zeros((len(field_levels), grid.ny, grid.nx), dtype=float)
+            concentration = storage_xp.zeros((len(field_levels), row_stop - row_start, grid.nx), dtype=float)
             dry_flux = storage_xp.zeros_like(concentration)
             wet_flux = storage_xp.zeros_like(concentration)
             point_values = {
@@ -941,7 +955,7 @@ def _stream_gaussian_grid_concentrations(
                         point_values[rec.id]["wet_flux"] += value * source_wet_rate * mixing_height
 
             for level_index, level in enumerate(field_levels):
-                below_ground = float(level) < storage_xp.asarray(terrain_m)
+                below_ground = float(level) < storage_xp.asarray(local_terrain_m)
                 concentration[level_index][below_ground] = 0.0
                 dry_flux[level_index][below_ground] = 0.0
                 wet_flux[level_index][below_ground] = 0.0
@@ -962,16 +976,29 @@ def _stream_gaussian_grid_concentrations(
                 }
                 point_rows.append(row)
                 rows.append(row)
-            writer.write_time(
-                sample_time,
-                concentration=gpu.asnumpy(concentration),
-                dry_flux=gpu.asnumpy(dry_flux),
-                wet_flux=gpu.asnumpy(wet_flux),
-                receptor_rows=point_rows,
-            )
+            field_c = gpu.asnumpy(concentration)
+            field_d = gpu.asnumpy(dry_flux)
+            field_w = gpu.asnumpy(wet_flux)
+            if ctx.size > 1:
+                # Gather the row blocks on rank 0 in row order.
+                blocks = ctx.gather((row_start, field_c, field_d, field_w))
+                if blocks is not None:
+                    blocks = sorted(blocks, key=lambda item: item[0])
+                    field_c = np.concatenate([b[1] for b in blocks], axis=1)
+                    field_d = np.concatenate([b[2] for b in blocks], axis=1)
+                    field_w = np.concatenate([b[3] for b in blocks], axis=1)
+            if writer is not None:
+                writer.write_time(
+                    sample_time,
+                    concentration=field_c,
+                    dry_flux=field_d,
+                    wet_flux=field_w,
+                    receptor_rows=point_rows,
+                )
             if progress_callback is not None:
-                progress_callback(time_index, sample_time)
-            else:
+                if ctx.is_root:
+                    progress_callback(time_index, sample_time)
+            elif ctx.is_root:
                 LOGGER.info(
                     "Spritz Gaussian puff: concentration output interval reached index=%d output_time_s=%.0f",
                     time_index,
@@ -1273,7 +1300,7 @@ def run(
     meteo = read_meteorology(meteo_path)
     terrain_fields = terrain_fields_for_grid(terrain_input, config)
     fmt = infer_format(output, output_format)
-    if ctx.is_root and ctx.size == 1 and fmt == "netcdf" and concentration_output_mode(config) in {"grid", "both"}:
+    if fmt == "netcdf" and concentration_output_mode(config) in {"grid", "both"}:
         config.validate()
         stability = str(config.run.get("stability", config.run.get("STABILITY", "D")))
         numerical_mode = str(config.run.get("numerical_mode", config.run.get("NUMERICAL_MODE", "puff"))).lower()
@@ -1314,6 +1341,7 @@ def run(
                 terrain_fields=terrain_fields,
                 progress_callback=progress_callback,
                 gpu_backend=gpu_backend,
+                parallel=parallel,
             )
             ctx.barrier()
             return rows

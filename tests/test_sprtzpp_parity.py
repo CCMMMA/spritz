@@ -1,0 +1,61 @@
+"""Python/C++ parity checks for the sprtzpp implementation.
+
+Skipped unless ``SPRTZPP_BIN`` points to a built ``sprtzpp`` executable, so
+the Python suite never depends on a C++ toolchain. CI builds sprtzpp and sets
+the variable.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from sprtz.io.netcdf_cf import available as netcdf_available
+from sprtz.workflow import run_workflow
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "tools"))
+
+from sprtzpp_compare import compare_path  # noqa: E402
+
+BIN = os.environ.get("SPRTZPP_BIN")
+pytestmark = pytest.mark.skipif(not BIN or not Path(BIN).exists(), reason="SPRTZPP_BIN not set to a built sprtzpp executable")
+
+CASES = [
+    ("minimal.json", "gaussian", "json"),
+    ("minimal.json", "particles", "json"),
+    ("minimal.inp", "gaussian", "json"),
+    ("wildfire_minimal.json", "firefront", "json"),
+    ("wildfire_minimal.json", "fire+puff", "json"),
+    ("minimal.json", "gaussian", "netcdf"),
+    ("minimal.json", "particles", "netcdf"),
+    ("wildfire_minimal.json", "firefront", "netcdf"),
+]
+
+
+@pytest.mark.parametrize("example,backend,interchange", CASES)
+def test_sprtzpp_matches_python(tmp_path: Path, example: str, backend: str, interchange: str) -> None:
+    if interchange == "netcdf" and not netcdf_available():
+        pytest.skip("netCDF4 not installed")
+    config = REPO / "examples" / example
+    py_out = tmp_path / "python"
+    cpp_out = tmp_path / "cpp"
+    run_workflow(config, py_out, backend=backend, interchange=interchange)
+    subprocess.run(
+        [str(BIN), "run", str(config), "--output-dir", str(cpp_out), "--backend", backend, "--interchange", interchange],
+        check=True,
+        capture_output=True,
+    )
+    reports = compare_path(py_out, cpp_out, rtol=1e-9, atol=1e-9)
+    assert reports
+    failures = [(r.name, r.messages[:3]) for r in reports if not r.ok]
+    assert not failures, failures
+
+
+def test_sprtzpp_validate_and_doctor() -> None:
+    subprocess.run([str(BIN), "validate", str(REPO / "examples" / "minimal.json")], check=True, capture_output=True)
+    subprocess.run([str(BIN), "doctor"], check=True, capture_output=True)

@@ -4,10 +4,20 @@
 
 # Spritz
 
+[![Python CI](https://github.com/CCMMMA/spritz/actions/workflows/python.yml/badge.svg)](https://github.com/CCMMMA/spritz/actions/workflows/python.yml)
+[![C++ CI](https://github.com/CCMMMA/spritz/actions/workflows/cpp.yml/badge.svg)](https://github.com/CCMMMA/spritz/actions/workflows/cpp.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Spritz is a GitHub-ready, clean-room, pure Python 3 project for atmospheric puff
 and dispersion modeling workflows.
 
 It provides shared configuration, legacy-control parsing, NetCDF-CF interoperability, command-line tools, examples, tests, unified Gaussian and particle dispersion backend selection, SpritzPost-style postprocessing, and publishing-quality visualization.
+
+A clean-room C++17 implementation, `sprtzpp` (`src/sprtzpp/`), runs the same
+configuration files and writes the same NetCDF-CF/JSON/CSV products for
+SpritzWRF, SpritzMet, Spritz Gaussian/particles, SpritzFire and SpritzPost. It
+adds hybrid MPI + OpenMP + CUDA parallelism. See
+[C++ implementation](#c-implementation-sprtzpp).
 
 > Status: beta production software infrastructure. This repository does **not** contain, translate, embed, or redistribute proprietary Fortran sources, executables, manuals, sample data, or parameter tables from third-party modeling suites.
 
@@ -28,6 +38,40 @@ It provides shared configuration, legacy-control parsing, NetCDF-CF interoperabi
 | `sprtz-plot` | `sprtz.models.visualization` | Publishing-quality figures. |
 | `sprtzfire` | `sprtz.models.firefront` | Clean-room stochastic wildfire spread, optional spotting/FIRMS/buoyancy/GPU/MPI. |
 | `sprtz run` | `sprtz.workflow` | End-to-end orchestration. |
+| `sprtzpp` | `src/sprtzpp` (C++17) | MPI/OpenMP/CUDA implementation of SpritzWRF, SpritzMet, Spritz, particles, SpritzFire, SpritzPost with Python-compatible I/O. |
+
+## C++ implementation (sprtzpp)
+
+![Python and C++ implementations](docs/assets/sprtzpp_architecture.svg)
+
+```bash
+cmake -S src/sprtzpp -B build/sprtzpp -DCMAKE_BUILD_TYPE=Release   # add -DSPRTZPP_ENABLE_CUDA=ON for GPUs
+cmake --build build/sprtzpp -j && ctest --test-dir build/sprtzpp
+build/sprtzpp/sprtzpp run examples/minimal.json --output-dir /tmp/sprtzpp_smoke --interchange netcdf
+OMP_NUM_THREADS=8 mpiexec -n 4 build/sprtzpp/sprtzpp run examples/minimal.json --output-dir /tmp/sprtzpp_mpi --parallel mpi
+python tools/sprtzpp_compare.py /tmp/sprtz_smoke /tmp/sprtzpp_smoke      # parity check against the Python product
+```
+
+Both implementations are kept consistent (see `AGENTS.md`): products agree
+within `rtol = atol = 1e-9`, and seeded particle and fire products are
+bit-identical on Linux. Results do not depend on the number of MPI ranks,
+OpenMP threads or the GPU. Terrain acquisition, downloaders, backward
+attribution, satellite evaluation, binary legacy exports and plotting stay in
+Python. Benchmarks and parity results for every use case are in
+`docs/sprtzpp.md`.
+
+<!-- sprtzpp-readme-results:begin -->
+Use-case benchmark (Xeon Gold 5218, 32 cores; all products pass the parity gate):
+
+| Use case | Python | C++ serial | C++ OpenMP | C++ MPI (4) | Speed-up |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 01 high-resolution wind (SpritzWRF/SpritzMet) | 850 s | 46.7 s | 46.9 s | 47.6 s | 18x |
+| 02 wildfire arson, puff | 54.3 s | 50.7 s | 50.0 s | 52.9 s | 1.1x (I/O bound) |
+| 02 wildfire arson, particles | 62.2 s | 44.7 s | 44.8 s | 49.5 s | 1.4x (I/O bound) |
+| 03 satellite AI evaluation (SpritzMet 3-D) | 2697 s | 114.1 s | 102.8 s | 108.5 s | 26x |
+
+![Python versus C++ wall-clock time](docs/assets/sprtzpp_timings.png)
+<!-- sprtzpp-readme-results:end -->
 
 ## SpritzFire Quick Start
 
@@ -84,6 +128,7 @@ See `docs/firefront.md`, `docs/firefront_numerical.md`, `docs/firefront_spotting
 | `docs/production_readiness.md` | Operational readiness checks. |
 | `docs/migration_notes.md` | Migration notes for compatible workflows. |
 | `docs/usecases.md` | Index of runnable use-case templates. |
+| `docs/sprtzpp.md` | C++17 implementation: build, CLI, MPI/OpenMP/CUDA model, parity gate, benchmarks. |
 
 ## Recommended Reading Paths
 
@@ -298,16 +343,18 @@ This repository is production-ready as Python software infrastructure when the l
 ## Repository layout
 
 ```text
-src/sprtz/       Python package
+src/sprtz/           Python package (reference implementation)
+src/sprtzpp/         C++17 implementation (CMake, MPI/OpenMP/CUDA)
 tests/               pytest suite
 examples/            coherent JSON, legacy, raster examples
 docs/                architecture, SpritzWRF/SpritzMet, I/O, validation, production, visualization notes
-.github/workflows/   CI template
+tools/               developer tools (plotter, sprtzpp parity/compare/report)
+.github/workflows/   CI/CD: Python tests, C++ build/parity, releases
 ```
 
 ## License
 
-MIT for the Python code in this repository. Spritz, SpritzWRF, SpritzMet,
+MIT for the Python and C++ code in this repository. Spritz, SpritzWRF, SpritzMet,
 Terrain, and SpritzPost name the clean-room components in this project.
 
 ## Operational use cases

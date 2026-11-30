@@ -239,9 +239,14 @@ def simulate_particles(
     # Shared output belongs exclusively to rank 0.  Keep this guard here as
     # well as in run() so direct simulate_particles() callers cannot make a
     # worker rank create or modify the NetCDF dataset.
+    # Dense gridded fields are accumulated on every rank (each rank owns a
+    # subset of sources); rank partials are summed on rank 0, which alone
+    # opens the writer.  Without this, MPI runs would expand every grid cell
+    # into a receptor row and change the product layout.
+    dense_fields = dense_output is not None
     if dense_output is not None and not ctx.is_root:
         dense_output = None
-    if dense_output is not None:
+    if dense_fields:
         receptors = point_receptors
     grid = Grid(**asdict(config.grid))
     terrain_m = np.asarray(sampled_terrain.get("terrain_m", np.zeros((grid.ny, grid.nx), dtype=float)), dtype=float)
@@ -310,7 +315,7 @@ def simulate_particles(
         firefighter_factor = _firefighters_emission_factor(config, sample_dt)
         receptor_values = {rec.id: {"concentration": 0.0, "dry_flux": 0.0, "wet_flux": 0.0} for rec in receptors}
         local_values = {rec.id: {"concentration": 0.0, "dry_flux": 0.0, "wet_flux": 0.0} for rec in receptors}
-        field_concentration = np.zeros((len(field_levels), grid.ny, grid.nx), dtype=float) if dense_writer is not None else None
+        field_concentration = np.zeros((len(field_levels), grid.ny, grid.nx), dtype=float) if dense_fields else None
         field_dry_flux = np.zeros_like(field_concentration) if field_concentration is not None else None
         field_wet_flux = np.zeros_like(field_concentration) if field_concentration is not None else None
         sample_window = min(duration, max(float(time_value), 0.0))
@@ -447,7 +452,7 @@ def simulate_particles(
                     )
                     conc_grid = mass_grid * particle_mass / cell_volume * firefighter_factor
                     conc_grid = np.where(float(level) >= terrain_m, conc_grid, 0.0)
-                    if dense_writer is not None and field_concentration is not None and field_dry_flux is not None and field_wet_flux is not None:
+                    if field_concentration is not None and field_dry_flux is not None and field_wet_flux is not None:
                         field_concentration[level_index] += conc_grid
                         field_dry_flux[level_index] += conc_grid * max(src.deposition_velocity, 0.0)
                         field_wet_flux[level_index] += conc_grid * (max(src.wet_scavenging, 0.0) + washout_rate)
@@ -460,6 +465,18 @@ def simulate_particles(
                                 local_values[rec_id]["dry_flux"] += value * max(src.deposition_velocity, 0.0)
                                 local_values[rec_id]["wet_flux"] += value * (max(src.wet_scavenging, 0.0) + washout_rate)
         gathered = ctx.allgather(local_values)
+        if ctx.size > 1 and field_concentration is not None and field_dry_flux is not None and field_wet_flux is not None:
+            # Sum rank partials on rank 0 in rank order (0.0 + rank0 + rank1 + ...),
+            # the same reduction order used for receptor values.
+            partials = ctx.gather((field_concentration, field_dry_flux, field_wet_flux))
+            if partials is not None:
+                field_concentration = np.zeros_like(field_concentration)
+                field_dry_flux = np.zeros_like(field_concentration)
+                field_wet_flux = np.zeros_like(field_concentration)
+                for part_c, part_d, part_w in partials:
+                    field_concentration += part_c
+                    field_dry_flux += part_d
+                    field_wet_flux += part_w
         for partial in gathered:
             for rec_id, values in partial.items():
                 receptor_values[rec_id]["concentration"] += float(values["concentration"])
@@ -540,7 +557,7 @@ def run(
     fmt = infer_format(output, output_format)
     dense_output = (
         output
-        if ctx.is_root and ctx.size == 1 and fmt == "netcdf" and concentration_output_mode(config) in {"grid", "both"}
+        if fmt == "netcdf" and concentration_output_mode(config) in {"grid", "both"}
         else None
     )
     rows = simulate_particles(

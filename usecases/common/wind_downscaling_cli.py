@@ -366,10 +366,12 @@ def _expand_or_remap_wind(
                 return arr[np.newaxis, :, :, :]
             if arr.shape[0] == 1:
                 return np.broadcast_to(arr[np.newaxis, :, :, :], (1, nz, *arr.shape[-2:])).copy()
-            raise ValueError(
-                f"--field-z-levels contains {nz} heights, but {field_name} has {arr.shape[0]} WRF levels"
-            )
-        return np.broadcast_to(arr[:, np.newaxis, :, :], (arr.shape[0], nz, *arr.shape[-2:])).copy()
+            # Streaming selects one time frame and keeps every WRF level:
+            # treat the level,y,x slice as a single-time cube and remap it
+            # with the WRF level heights below.
+            arr = arr[np.newaxis, :, :, :]
+        else:
+            return np.broadcast_to(arr[:, np.newaxis, :, :], (arr.shape[0], nz, *arr.shape[-2:])).copy()
     if arr.ndim == 4:
         if arr.shape[1] == 1:
             return np.broadcast_to(arr, (arr.shape[0], nz, *arr.shape[-2:])).copy()

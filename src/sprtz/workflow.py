@@ -66,9 +66,14 @@ def run_workflow(
         if ctx.enabled and config.fire and config.fire.parallel != "serial":
             from .models.firefront_mpi import run_mpi
 
-            run_mpi(str(config_path), str(out), config_override=config)
-            return ctx.bcast({"backend": model_backend, "firefront": str(out / "firefront.nc"), "parallel": "mpi"}, root=0)
-        result = run_firefront_serial(config, out, interchange)
+            # Realizations split across ranks; rank 0 writes every product.
+            result = run_mpi(str(config_path), str(out), config_override=config, interchange=interchange)
+            result["backend"] = model_backend
+        else:
+            # Serial fire: only rank 0 runs and writes the shared products.
+            result = run_firefront_serial(config, out, interchange) if ctx.is_root else {}
+        ctx.barrier()
+        result = ctx.bcast(result, root=0)
         if model_backend.endswith("+puff"):
             config = from_mapping({**config.raw, "run": {**dict(config.raw.get("run", {})), "backend": "gaussian"}})
             puff_result = run_workflow(

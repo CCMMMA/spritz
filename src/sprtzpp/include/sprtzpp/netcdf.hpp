@@ -1,0 +1,78 @@
+// Sprtz C++ implementation (sprtzpp) - MIT License, clean-room.
+//
+// Thin RAII layer over the NetCDF-C API that reproduces the on-disk choices
+// of netCDF4-python as used by the Python suite: NETCDF4/HDF5 format,
+// ``zlib=True`` -> deflate level 4 with shuffle, Python ``str`` variables ->
+// NC_STRING, Python ``int`` attributes -> NC_INT64, ``float`` -> NC_DOUBLE.
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace sprtzpp {
+
+bool netcdf_available();
+std::string netcdf_library_version();
+
+class NcFile {
+ public:
+  NcFile() = default;
+  ~NcFile();
+  NcFile(const NcFile&) = delete;
+  NcFile& operator=(const NcFile&) = delete;
+
+  static NcFile create(const std::string& path);
+  static NcFile open(const std::string& path);
+  NcFile(NcFile&& other) noexcept;
+  NcFile& operator=(NcFile&& other) noexcept;
+  void close();
+  void sync();
+  const std::string& path() const { return path_; }
+
+  // ------------------------------------------------------------- writing
+  int def_dim(const std::string& name, std::size_t len);
+  int def_var(const std::string& name, int nc_type, const std::vector<std::string>& dims, bool zlib = false);
+  int var_id(const std::string& name) const;  // -1 when missing
+  void att_text(int varid, const std::string& name, const std::string& value);
+  void att_double(int varid, const std::string& name, double value);
+  void att_int64(int varid, const std::string& name, long long value);
+  void att_float_array(int varid, const std::string& name, const std::vector<float>& values);
+  void put_double(int varid, const std::vector<double>& values);
+  void put_float(int varid, const std::vector<float>& values);
+  void put_int(int varid, const std::vector<int>& values);
+  void put_strings(int varid, const std::vector<std::string>& values);
+  // Write a contiguous hyperslab starting at ``start`` with ``count``.
+  void put_double_slab(int varid, const std::vector<std::size_t>& start, const std::vector<std::size_t>& count, const double* data);
+
+  // ------------------------------------------------------------- reading
+  bool has_var(const std::string& name) const { return var_id(name) >= 0; }
+  bool has_dim(const std::string& name) const;
+  std::size_t dim_len(const std::string& name) const;
+  std::vector<std::string> var_names() const;
+  std::vector<std::string> dim_names() const;
+  std::vector<std::string> var_dims(const std::string& name) const;
+  std::vector<std::size_t> var_shape(const std::string& name) const;
+  int var_type(const std::string& name) const;
+  // Values as float64 with netCDF4-python auto scale (scale_factor/add_offset).
+  std::vector<double> get_double(const std::string& name) const;
+  std::vector<std::string> get_strings(const std::string& name) const;  // NC_STRING or char arrays (last dim)
+  bool has_att(const std::string& var, const std::string& name) const;  // var "" = global
+  std::optional<std::string> att_string(const std::string& var, const std::string& name) const;  // Python str(getattr)
+  std::vector<std::string> att_names(const std::string& var) const;
+
+ private:
+  [[maybe_unused]] int ncid_ = -1;
+  std::string path_;
+  [[maybe_unused]] bool writable_ = false;
+  int varid_or_global(const std::string& var) const;
+};
+
+// NetCDF type constants re-exported to avoid including netcdf.h in headers.
+namespace nct {
+extern const int DOUBLE, FLOAT, INT, INT64, STRING, BYTE, CHAR;
+}
+
+}  // namespace sprtzpp

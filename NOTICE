@@ -1,4 +1,4 @@
-Spritz is an independent clean-room Python implementation inspired by public
+Spritz is an independent clean-room Python and C++ implementation inspired by public
 atmospheric puff-modeling workflows and file roles. It does not contain,
 translate, embed, or redistribute proprietary Fortran source code, executables,
 manuals, sample data, or parameter tables from third-party modeling suites.

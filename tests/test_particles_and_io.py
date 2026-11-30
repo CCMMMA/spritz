@@ -154,6 +154,10 @@ def test_particle_worker_rank_never_opens_dense_netcdf(tmp_path, monkeypatch):
         def allgather(value):
             return [value]
 
+        @staticmethod
+        def gather(value, root=0):
+            return None
+
     cfg = load_config("examples/minimal.json")
     meteo_path = tmp_path / "meteo.json"
     spritzmet.run(cfg, meteo_path, "json")

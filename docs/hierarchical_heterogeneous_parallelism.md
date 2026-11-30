@@ -98,6 +98,16 @@ mpiexec -n 2 sprtz run examples/minimal.json --output-dir /tmp/spritz_mpi --para
 mpiexec -n 2 sprtz run examples/minimal.json --output-dir /tmp/spritz_hybrid --parallel mpi --thread-backend auto --threads-per-rank 2 --gpu-backend auto
 ```
 
+## C++ implementation
+
+The same three-level hierarchy (MPI ranks, shared-memory workers, accelerator)
+is implemented natively by `sprtzpp`: MPI ranks, OpenMP threads per rank
+(`--threads` or `OMP_NUM_THREADS`) and CUDA kernels (`--gpu-backend cuda`,
+`--gpu-device ID`). Each rank selects its device locally, and rank 0 alone
+writes shared products. See `docs/sprtzpp.md`.
+
+![sprtzpp hybrid execution](assets/sprtzpp_parallelism.svg)
+
 ## References
 
 - Message Passing Interface Forum. (1994). MPI: A message-passing interface standard. International Journal of Supercomputer Applications, 8(3-4), 159-416.

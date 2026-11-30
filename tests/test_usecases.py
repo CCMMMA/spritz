@@ -1962,3 +1962,36 @@ def test_backward_run_entrypoints_route_models(monkeypatch, tmp_path: Path) -> N
 
 def test_usecases_are_not_packaged_as_suite_modules() -> None:
     assert not (Path("src/sprtz/usecases")).exists()
+
+
+def test_high_resolution_wind_streamed_frame_remaps_all_wrf_levels() -> None:
+    """A streamed single-time frame keeps every WRF level as level,y,x and must be remapped, not rejected."""
+    module = _load_usecase_step("01_high_resolution_wind_field", "step_01_downscale_wind_impl.py")
+    lat = np.asarray([[40.0, 40.0], [40.01, 40.01]], dtype=float)
+    lon = np.asarray([[14.0, 14.01], [14.0, 14.01]], dtype=float)
+    u = np.zeros((3, 2, 2), dtype=float)
+    v = np.zeros((3, 2, 2), dtype=float)
+    u[0], u[1], u[2] = 10.0, 20.0, 40.0
+    v[0], v[1], v[2] = 1.0, 2.0, 4.0
+    wrf = spritzwrf.WRFWindField(
+        lat,
+        lon,
+        u,
+        v,
+        Path("wrf_stream.nc"),
+        time_index=0,
+        metadata={
+            "time_index": 0,
+            "level_index": "all",
+            "level_meters": [100.0, 200.0, 400.0],
+            "level_meters_kind": "height_above_sea_level",
+        },
+    )
+
+    remapped = module._with_vertical_level_metadata(wrf, [150.0, 300.0])
+
+    assert remapped.u.shape == (1, 2, 2, 2)
+    np.testing.assert_allclose(remapped.u[0, 0], 15.0)
+    np.testing.assert_allclose(remapped.u[0, 1], 30.0)
+    np.testing.assert_allclose(remapped.v[0, 1], 3.0)
+    assert remapped.metadata["vertical_level_remapping"] == "linear_interpolation_from_wrf_levels"

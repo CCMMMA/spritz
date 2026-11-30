@@ -98,6 +98,21 @@ mpiexec -n $SLURM_NTASKS sprtz-backward --config examples/backward_plume.json --
 - Run `sprtz doctor --require-mpi` on the target node before production jobs.
 - Prefer NetCDF-CF for chained HPC workflows.
 
+## C++ Implementation (sprtzpp)
+
+Build `sprtzpp` once per partition (CPU with MPI/OpenMP, GPU with
+`-DSPRTZPP_ENABLE_CUDA=ON`) and launch it like the Python commands:
+
+```bash
+#SBATCH --ntasks=4
+#SBATCH --cpus-per-task=8
+export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK}
+srun build/sprtzpp/sprtzpp run examples/minimal.json --output-dir out_cpp --parallel mpi
+```
+
+`tools/sprtzpp_usecase_parity.sh` runs all use cases with both implementations
+inside an allocation and records timings and parity (`docs/sprtzpp.md`).
+
 ## References
 
 - Message Passing Interface Forum. (1994). MPI: A message-passing interface standard. International Journal of Supercomputer Applications, 8(3-4), 159-416.

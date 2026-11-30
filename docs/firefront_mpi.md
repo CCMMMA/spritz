@@ -12,7 +12,37 @@ mpiexec -n 4 sprtzfire --config examples/wildfire_mpi.json --output-dir output_f
 
 MPI remains optional and requires `mpi4py`.
 
+### Equivalence with serial runs
+
+Rank `r` runs `ceil(R / size)` realizations drawn from an independent stream
+seeded with `fire.seed + r`. The serial NumPy mode draws all realizations from
+one sequential stream, so an MPI ensemble is statistically, not bitwise,
+equivalent to a serial ensemble of the same size. Everything that does not
+depend on the random stream follows the serial path exactly:
+
+- the wind comes from `run.default_fire_wind_speed` and
+  `run.default_fire_wind_dir_rad`, as in serial runs;
+- the fireline intensity is deterministic and taken from rank 0;
+- snapshot times come from the deterministic time stepping, and the
+  probability of each snapshot is the realization-weighted mean of the rank
+  probabilities, `sum_r n_r p_r / R`, so the GeoJSON perimeters are filled;
+- `--interchange json` writes `firefront.json`, and the `fire+puff` backend
+  runs the Gaussian smoke stage after the fire stage;
+- rank 0 alone writes `firefront.nc|json`, `firefront.csv` and
+  `fire_perimeter.geojson`.
+
+Earlier versions used a fixed 4 m/s wind, wrote zero intensity and an empty
+perimeter file, always wrote NetCDF, and skipped the puff stage of `fire+puff`
+under MPI.
+
 Use `--gpu-backend auto` or `--gpu-backend cupy` to select one optional CUDA backend per rank. Realization splitting is retained because it minimizes communication and composes cleanly with one GPU per MPI process.
+
+## C++ implementation
+
+`sprtzpp spritzfire --parallel mpi` (or `sprtzpp run ... --backend firefront`
+under `mpiexec`) uses the same ceil-sized realization chunks, `seed + rank`
+streams and rank-0 reduction as `firefront_mpi.py`, and produces identical
+products. Inside each rank, OpenMP threads sweep CA cells.
 
 ## References
 

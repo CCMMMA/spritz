@@ -22,6 +22,23 @@ mpiexec -n 4 sprtzfire --config examples/wildfire_mpi.json --output-dir output_f
 
 SpritzFire's best MPI decomposition is realization splitting. Each rank owns independent stochastic realizations; a CUDA backend is selected per rank and should keep CA state on device between output intervals in accelerated implementations.
 
+## C++ implementation
+
+`sprtzpp spritzfire --gpu-backend cuda` runs the CA sweep in a CUDA kernel when
+`fire.rng_mode = "parallel"` is set. That mode uses a counter-based random
+hash, recorded in the NetCDF `rng_mode` attribute, which is statistically but
+not bitwise equivalent to the NumPy stream. With the default `numpy` mode the
+C++ binary keeps the bit-compatible CPU stream and logs that the GPU sweep was
+skipped.
+
+On a Tesla V100 (401 x 401 cells, 64 realizations, 4 h) the CUDA sweep took
+13.39 s, compared with 13.38 s for 16 OpenMP threads and 90.76 s for one thread.
+All three products were bit-identical. The current kernel is transfer-bound: buffers are
+allocated and the full ensemble state is copied to and from the device at every
+CA step, and the commit and snapshot reductions run on the host. Keeping the
+CA state resident on the device between output intervals, as recommended
+above, is the next optimisation. See `docs/sprtzpp.md` for the full benchmark.
+
 ## References
 
 - Sullivan, A. L. (2009). Wildland surface fire spread modelling, 1990-2007. 1: Physical and quasi-physical models. International Journal of Wildland Fire, 18(4), 349-368.

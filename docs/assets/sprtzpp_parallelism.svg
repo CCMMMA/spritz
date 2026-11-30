@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" font-family="Helvetica, Arial, sans-serif" font-size="13">
+  <title>sprtzpp hybrid execution: MPI ranks, OpenMP threads, CUDA devices, rank-0 NetCDF output</title>
+  <rect width="960" height="520" fill="#ffffff"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <rect x="360" y="18" width="240" height="56" rx="8" fill="#f1f5f9" stroke="#475569"/>
+  <text x="480" y="42" text-anchor="middle" font-weight="bold" fill="#0f172a">config.json + inputs</text>
+  <text x="480" y="62" text-anchor="middle" fill="#334155">WRF / meteo / terrain_inputs.nc</text>
+
+  <!-- ranks -->
+  <g>
+    <rect x="30" y="110" width="280" height="250" rx="10" fill="#fef3c7" stroke="#b45309"/>
+    <text x="170" y="134" text-anchor="middle" font-weight="bold" fill="#78350f">MPI rank 0 (root)</text>
+    <rect x="340" y="110" width="280" height="250" rx="10" fill="#fef3c7" stroke="#b45309"/>
+    <text x="480" y="134" text-anchor="middle" font-weight="bold" fill="#78350f">MPI rank 1</text>
+    <rect x="650" y="110" width="280" height="250" rx="10" fill="#fef3c7" stroke="#b45309" stroke-dasharray="6 4"/>
+    <text x="790" y="134" text-anchor="middle" font-weight="bold" fill="#78350f">MPI rank N-1</text>
+  </g>
+  <g fill="#ffffff" stroke="#b45309">
+    <rect x="50" y="148" width="240" height="96" rx="6"/>
+    <rect x="360" y="148" width="240" height="96" rx="6"/>
+    <rect x="670" y="148" width="240" height="96" rx="6"/>
+  </g>
+  <g fill="#0f172a" text-anchor="middle">
+    <text x="170" y="168" font-weight="bold">OpenMP threads</text>
+    <text x="480" y="168" font-weight="bold">OpenMP threads</text>
+    <text x="790" y="168" font-weight="bold">OpenMP threads</text>
+  </g>
+  <g fill="#fde68a" stroke="#92400e">
+    <rect x="62" y="180" width="48" height="24" rx="3"/><rect x="118" y="180" width="48" height="24" rx="3"/><rect x="174" y="180" width="48" height="24" rx="3"/><rect x="230" y="180" width="48" height="24" rx="3"/>
+    <rect x="372" y="180" width="48" height="24" rx="3"/><rect x="428" y="180" width="48" height="24" rx="3"/><rect x="484" y="180" width="48" height="24" rx="3"/><rect x="540" y="180" width="48" height="24" rx="3"/>
+    <rect x="682" y="180" width="48" height="24" rx="3"/><rect x="738" y="180" width="48" height="24" rx="3"/><rect x="794" y="180" width="48" height="24" rx="3"/><rect x="850" y="180" width="48" height="24" rx="3"/>
+  </g>
+  <g fill="#334155" text-anchor="middle" font-size="12">
+    <text x="170" y="230">rows / receptors / realizations</text>
+    <text x="480" y="230">rows / receptors / realizations</text>
+    <text x="790" y="230">rows / receptors / realizations</text>
+  </g>
+  <g fill="#ecfdf5" stroke="#047857">
+    <rect x="50" y="258" width="240" height="84" rx="6"/>
+    <rect x="360" y="258" width="240" height="84" rx="6"/>
+    <rect x="670" y="258" width="240" height="84" rx="6"/>
+  </g>
+  <g fill="#064e3b" text-anchor="middle">
+    <text x="170" y="280" font-weight="bold">CUDA device (optional)</text>
+    <text x="480" y="280" font-weight="bold">CUDA device (optional)</text>
+    <text x="790" y="280" font-weight="bold">CUDA device (optional)</text>
+    <text x="170" y="302" font-size="12">puff_grid / idw / fire kernels</text>
+    <text x="480" y="302" font-size="12">puff_grid / idw / fire kernels</text>
+    <text x="790" y="302" font-size="12">puff_grid / idw / fire kernels</text>
+    <text x="170" y="322" font-size="12">-fmad=false, CPU fallback</text>
+    <text x="480" y="322" font-size="12">-fmad=false, CPU fallback</text>
+    <text x="790" y="322" font-size="12">-fmad=false, CPU fallback</text>
+  </g>
+
+  <path d="M420,74 L170,108" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+  <path d="M480,74 L480,108" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+  <path d="M540,74 L790,108" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+
+  <!-- gather -->
+  <path d="M480,360 L250,398" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+  <path d="M790,360 L280,404" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+  <text x="600" y="392" fill="#334155" font-size="12">gather / ordered reduction</text>
+  <path d="M170,360 L170,398" stroke="#475569" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+
+  <rect x="30" y="400" width="280" height="96" rx="10" fill="#eff6ff" stroke="#2563eb"/>
+  <text x="170" y="424" text-anchor="middle" font-weight="bold" fill="#1e3a8a">rank 0 only</text>
+  <text x="170" y="446" text-anchor="middle" fill="#1e3a8a">post-IDW SpritzMet operators</text>
+  <text x="170" y="466" text-anchor="middle" fill="#1e3a8a">atomic NetCDF-CF / JSON / CSV write</text>
+  <text x="170" y="486" text-anchor="middle" fill="#1e3a8a">(zlib + shuffle, as in Python)</text>
+
+  <rect x="400" y="420" width="520" height="70" rx="10" fill="#f8fafc" stroke="#94a3b8"/>
+  <text x="660" y="444" text-anchor="middle" fill="#0f172a">Invariant: output is independent of ranks, threads and device</text>
+  <text x="660" y="466" text-anchor="middle" fill="#334155" font-size="12">disjoint writes, fixed summation order, NumPy-compatible RNG streams</text>
+  <text x="660" y="482" text-anchor="middle" fill="#334155" font-size="12">(fire MPI seed+rank and fire.rng_mode=parallel: statistically equivalent)</text>
+</svg>

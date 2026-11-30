@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" font-family="Helvetica, Arial, sans-serif" font-size="13">
+  <title>Sprtz Python and C++ (sprtzpp) implementations sharing configuration and NetCDF-CF interchange</title>
+  <rect width="960" height="600" fill="#ffffff"/>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <!-- shared contract -->
+  <rect x="300" y="20" width="360" height="92" rx="10" fill="#f1f5f9" stroke="#475569"/>
+  <text x="480" y="44" text-anchor="middle" font-weight="bold" font-size="15" fill="#0f172a">Shared contract</text>
+  <text x="480" y="66" text-anchor="middle" fill="#334155">config.json / legacy .inp (tolerant parser)</text>
+  <text x="480" y="86" text-anchor="middle" fill="#334155">NetCDF-CF products, JSON/CSV fallbacks</text>
+  <text x="480" y="104" text-anchor="middle" fill="#334155">same seeds, same RNG stream (PCG64 + ziggurat)</text>
+
+  <!-- Python column -->
+  <rect x="30" y="150" width="400" height="300" rx="10" fill="#eff6ff" stroke="#2563eb"/>
+  <text x="230" y="176" text-anchor="middle" font-weight="bold" font-size="15" fill="#1e3a8a">Python suite: sprtz (src/sprtz)</text>
+  <g fill="#ffffff" stroke="#2563eb">
+    <rect x="50" y="192" width="170" height="40" rx="6"/>
+    <rect x="240" y="192" width="170" height="40" rx="6"/>
+    <rect x="50" y="244" width="170" height="40" rx="6"/>
+    <rect x="240" y="244" width="170" height="40" rx="6"/>
+    <rect x="50" y="296" width="170" height="40" rx="6"/>
+    <rect x="240" y="296" width="170" height="40" rx="6"/>
+    <rect x="50" y="348" width="360" height="40" rx="6"/>
+    <rect x="50" y="400" width="360" height="36" rx="6"/>
+  </g>
+  <g text-anchor="middle" fill="#0f172a">
+    <text x="135" y="217">SpritzWRF</text>
+    <text x="325" y="217">SpritzMet (+WRF downscaling)</text>
+    <text x="135" y="269">Spritz Gaussian puff/plume</text>
+    <text x="325" y="269">Spritz particles</text>
+    <text x="135" y="321">SpritzFire</text>
+    <text x="325" y="321">SpritzPost</text>
+    <text x="230" y="373">Python-only: Terrain/MakeGeo/CTGPROC, FIRMS, backward,</text>
+    <text x="230" y="425">satellite evaluation, CALPUFF/CALMET binaries, plotting</text>
+  </g>
+
+  <!-- C++ column -->
+  <rect x="530" y="150" width="400" height="300" rx="10" fill="#fef3c7" stroke="#b45309"/>
+  <text x="730" y="176" text-anchor="middle" font-weight="bold" font-size="15" fill="#78350f">C++17 implementation: sprtzpp (src/sprtzpp)</text>
+  <g fill="#ffffff" stroke="#b45309">
+    <rect x="550" y="192" width="170" height="40" rx="6"/>
+    <rect x="740" y="192" width="170" height="40" rx="6"/>
+    <rect x="550" y="244" width="170" height="40" rx="6"/>
+    <rect x="740" y="244" width="170" height="40" rx="6"/>
+    <rect x="550" y="296" width="170" height="40" rx="6"/>
+    <rect x="740" y="296" width="170" height="40" rx="6"/>
+    <rect x="550" y="348" width="360" height="88" rx="6"/>
+  </g>
+  <g text-anchor="middle" fill="#0f172a">
+    <text x="635" y="217">spritzwrf</text>
+    <text x="825" y="217">spritzmet / spritzmet-wrf</text>
+    <text x="635" y="269">spritz (gaussian)</text>
+    <text x="825" y="269">particles</text>
+    <text x="635" y="321">spritzfire</text>
+    <text x="825" y="321">spritzpost</text>
+    <text x="730" y="370" font-weight="bold">Hybrid / heterogeneous parallel layer</text>
+    <text x="730" y="391">MPI ranks: rows, receptors, sources, realizations</text>
+    <text x="730" y="410">OpenMP threads per rank: cells, IDW nodes, CA cells</text>
+    <text x="730" y="429">CUDA kernels: puff grid, IDW apply, fire CA (opt-in)</text>
+  </g>
+
+  <!-- arrows from contract -->
+  <path d="M400,112 L260,150" stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+  <path d="M560,112 L700,150" stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+
+  <!-- parity -->
+  <rect x="230" y="490" width="500" height="80" rx="10" fill="#ecfdf5" stroke="#047857"/>
+  <text x="480" y="514" text-anchor="middle" font-weight="bold" font-size="15" fill="#064e3b">Parity gate (tools/sprtzpp_compare.py, tests, CI)</text>
+  <text x="480" y="536" text-anchor="middle" fill="#065f46">dimensions, variables, dtypes, attributes, values</text>
+  <text x="480" y="556" text-anchor="middle" fill="#065f46">bit-exact RNG products on glibc; deterministic fields within 1e-9</text>
+  <path d="M230,450 L360,490" stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+  <path d="M730,450 L600,490" stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+</svg>

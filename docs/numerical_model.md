@@ -214,6 +214,16 @@ can also be exported as a clean-room CALPUFF-style concentration binary with
 
 The numerical methods are transparent, deterministic, unit-tested approximations suitable for research software infrastructure, migration scaffolding, education, sensitivity testing, and early-stage workflow development. Regulatory equivalence or operational acceptance requires independent validation against accepted cases and an explicit acceptance envelope.
 
+## C++ implementation
+
+The equations above are implemented a second time in C++ (`src/sprtzpp`). The
+C++ code keeps the same coefficients, summation order (NumPy pairwise sums),
+float32 promotion rules and random streams (PCG64 + ziggurat), and is built
+without FMA contraction or fast-math. Deterministic fields therefore agree
+with Python within `1e-9` relative, and seeded particle and fire products are
+bit-identical on Linux. Any change to this document's numerics must be
+applied to both implementations (`AGENTS.md`).
+
 ## References
 
 - Weil, J. C., Sykes, R. I., and Venkatram, A. (1992). Evaluating air-quality models: review and outlook. Journal of Applied Meteorology, 31(10), 1121-1145.
