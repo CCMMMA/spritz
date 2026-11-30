@@ -41,11 +41,19 @@ jobs:
           ./build/sprtzpp/sprtzpp run examples/minimal.json --output-dir /tmp/sprtzpp_serial --interchange netcdf
           mpiexec --oversubscribe -n 2 ./build/sprtzpp/sprtzpp run examples/minimal.json --output-dir /tmp/sprtzpp_mpi --interchange netcdf --parallel mpi
           python tools/sprtzpp_compare.py /tmp/sprtzpp_serial /tmp/sprtzpp_mpi
-      - name: Serial build without MPI/OpenMP/NetCDF
+      - name: Install script and find_package(sprtzpp) consumer
         run: |
-          cmake -S src/sprtzpp -B build/minimal -DSPRTZPP_ENABLE_MPI=OFF -DSPRTZPP_ENABLE_OPENMP=OFF -DSPRTZPP_ENABLE_NETCDF=OFF
-          cmake --build build/minimal -j 4
-          ctest --test-dir build/minimal --output-on-failure
+          src/sprtzpp/install.sh --prefix "${RUNNER_TEMP}/sprtzpp" --build-dir build/sprtzpp-install --require-netcdf --jobs 4
+          "${RUNNER_TEMP}/sprtzpp/bin/sprtzpp" run "${RUNNER_TEMP}/sprtzpp/share/sprtzpp/examples/minimal.json" --output-dir /tmp/sprtzpp_installed --interchange netcdf
+          cmake -S src/sprtzpp/examples/consumer -B build/consumer -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/sprtzpp"
+          cmake --build build/consumer
+          ./build/consumer/sprtzpp_consumer examples/minimal.json
+      - name: Serial build without MPI/OpenMP/NetCDF (minimal preset)
+        working-directory: src/sprtzpp
+        run: |
+          cmake --preset minimal
+          cmake --build --preset minimal -j 4
+          ctest --preset minimal
 
   macos:
     name: sprtzpp macOS (OpenMP + NetCDF)
@@ -53,10 +61,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: brew install netcdf libomp cmake
+      - run: src/sprtzpp/install.sh --prefix "${RUNNER_TEMP}/sprtzpp" --no-mpi --require-netcdf --jobs 4
       - run: |
-          cmake -S src/sprtzpp -B build/sprtzpp -DSPRTZPP_ENABLE_MPI=OFF
-          cmake --build build/sprtzpp -j 4
-          ctest --test-dir build/sprtzpp --output-on-failure
+          cmake -S src/sprtzpp/examples/consumer -B build/consumer -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/sprtzpp"
+          cmake --build build/consumer
+          ./build/consumer/sprtzpp_consumer examples/minimal.json
 
   cuda:
     name: sprtzpp CUDA compile check

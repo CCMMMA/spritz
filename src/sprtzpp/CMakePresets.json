@@ -1,0 +1,49 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release: NetCDF + MPI + OpenMP when found",
+      "binaryDir": "${sourceDir}/../../build/sprtzpp",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "cuda",
+      "inherits": "release",
+      "displayName": "Release with CUDA kernels",
+      "binaryDir": "${sourceDir}/../../build/sprtzpp-cuda",
+      "cacheVariables": { "SPRTZPP_ENABLE_CUDA": "ON" }
+    },
+    {
+      "name": "minimal",
+      "inherits": "release",
+      "displayName": "Serial, JSON-only (no MPI, OpenMP or NetCDF)",
+      "binaryDir": "${sourceDir}/../../build/sprtzpp-minimal",
+      "cacheVariables": {
+        "SPRTZPP_ENABLE_MPI": "OFF",
+        "SPRTZPP_ENABLE_OPENMP": "OFF",
+        "SPRTZPP_ENABLE_NETCDF": "OFF"
+      }
+    },
+    {
+      "name": "debug",
+      "inherits": "release",
+      "displayName": "Debug build",
+      "binaryDir": "${sourceDir}/../../build/sprtzpp-debug",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "cuda", "configurePreset": "cuda" },
+    { "name": "minimal", "configurePreset": "minimal" },
+    { "name": "debug", "configurePreset": "debug" }
+  ],
+  "testPresets": [
+    { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
+    { "name": "cuda", "configurePreset": "cuda", "output": { "outputOnFailure": true } },
+    { "name": "minimal", "configurePreset": "minimal", "output": { "outputOnFailure": true } },
+    { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } }
+  ]
+}

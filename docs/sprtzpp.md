@@ -61,33 +61,88 @@ statistically, not bitwise, equivalent to the Python `numpy` mode, and the
 mode is recorded in the NetCDF global attribute `rng_mode`. The default `numpy` mode is
 bit-compatible with Python.
 
-## Build
+## Build and Install
 
-Requirements: CMake 3.18 or newer and a C++17 compiler. NetCDF-C, MPI, OpenMP
-and the CUDA toolkit are optional, like `netCDF4`, `mpi4py` and CuPy in Python.
+Requirements: CMake 3.18 or newer (3.21 for presets) and a C++17 compiler.
+NetCDF-C, MPI, OpenMP and the CUDA toolkit are optional, like `netCDF4`,
+`mpi4py` and CuPy in Python. Typical system packages:
+
+| Platform | Packages |
+| --- | --- |
+| Debian/Ubuntu | `cmake g++ libnetcdf-dev libopenmpi-dev openmpi-bin` |
+| macOS (Homebrew) | `cmake netcdf libomp open-mpi` |
+| HPC modules | a C++17 compiler, `cmake`, `netcdf-c`, an MPI module, optionally `cuda` |
+
+### One-step install
+
+`install.sh` configures, builds, runs `ctest`, installs, and checks the
+installed binary with `sprtzpp doctor`:
+
+```bash
+src/sprtzpp/install.sh --prefix "$HOME/.local"                  # NetCDF + MPI + OpenMP when found
+src/sprtzpp/install.sh --prefix "$HOME/.local" --require-netcdf  # fail instead of falling back to JSON-only
+src/sprtzpp/install.sh --prefix /opt/sprtzpp --cuda --cuda-arch 80
+src/sprtzpp/install.sh --help
+```
+
+### CMake presets
+
+```bash
+cd src/sprtzpp
+cmake --preset release            # also: cuda, minimal (no MPI/OpenMP/NetCDF), debug
+cmake --build --preset release
+ctest --preset release
+cmake --install ../../build/sprtzpp --prefix "$HOME/.local"
+```
+
+The `release` preset builds into `build/sprtzpp` at the repository root, the
+path used by `SPRTZPP_BIN=build/sprtzpp/sprtzpp` in the parity tests. Plain
+CMake works without presets:
 
 ```bash
 cmake -S src/sprtzpp -B build/sprtzpp -DCMAKE_BUILD_TYPE=Release
 cmake --build build/sprtzpp -j
 ctest --test-dir build/sprtzpp --output-on-failure
+cmake --install build/sprtzpp --prefix "$HOME/.local"
 ```
 
 | CMake option | Default | Effect |
 | --- | --- | --- |
 | `SPRTZPP_ENABLE_NETCDF` | `ON` | NetCDF-C via `nc-config` (static installations supported); without it only JSON interchange is available. |
+| `SPRTZPP_REQUIRE_NETCDF` | `OFF` | Fail the configuration instead of building JSON-only when NetCDF-C is missing. |
 | `SPRTZPP_NC_CONFIG` | auto | Path of the `nc-config` to use. |
 | `SPRTZPP_NETCDF_EXTRA_LIBS` | empty | Extra flags for static NetCDF chains, e.g. `-lssl -lcrypto`. |
 | `SPRTZPP_ENABLE_MPI` | `ON` | OpenMPI/MPICH distributed ranks. |
 | `SPRTZPP_ENABLE_OPENMP` | `ON` | Shared-memory threads (libomp from Homebrew on macOS). |
 | `SPRTZPP_ENABLE_CUDA` | `OFF` | CUDA kernels; set `SPRTZPP_CUDA_ARCHITECTURES` (default `70;80;90`). |
 | `SPRTZPP_BUILD_TESTS` | `ON` | C++ unit tests and smoke ctests. |
+| `SPRTZPP_INSTALL_DEVELOPMENT` | `ON` | Install headers, `libsprtzpp.a` and the CMake package. |
+| `SPRTZPP_VERSION_OVERRIDE` | empty | Version for builds outside a repository checkout; otherwise read from `pyproject.toml`. |
+| `SPRTZPP_EXAMPLES_DIR` | `examples/` | Examples used by the smoke tests and installed with the binary. |
 
-GPU build on a cluster node:
+The configure step ends with a one-line summary of the enabled features, for
+example `sprtzpp 0.4.4: NetCDF=ON MPI=ON OpenMP=ON CUDA=OFF prefix=...`.
 
-```bash
-cmake -S src/sprtzpp -B build/sprtzpp-cuda -DSPRTZPP_ENABLE_CUDA=ON -DSPRTZPP_CUDA_ARCHITECTURES=80
-cmake --build build/sprtzpp-cuda -j
+### Installed layout
+
+| Path under the prefix | Content |
+| --- | --- |
+| `bin/sprtzpp` | Command-line front end, with an RPATH to the dependency libraries found at build time. |
+| `share/sprtzpp/examples/` | `minimal.json`, `wildfire_minimal.json`, `wildfire_mpi.json`. |
+| `share/doc/sprtzpp/` | `README.md`, `LICENSE`, `NOTICE`. |
+| `include/sprtzpp/`, `lib/libsprtzpp.a` | Development files (`SPRTZPP_INSTALL_DEVELOPMENT`). |
+| `lib/cmake/sprtzpp/` | `find_package(sprtzpp)` package; it finds again the MPI, OpenMP and CUDA dependencies used by the build. |
+
+Using the library from another CMake project
+(`src/sprtzpp/examples/consumer` is a complete example):
+
+```cmake
+find_package(sprtzpp 0.4 REQUIRED)        # -DCMAKE_PREFIX_PATH=<prefix>
+target_link_libraries(my_tool PRIVATE sprtzpp::core)
 ```
+
+`sprtzpp::core` propagates `-ffp-contract=off -fno-fast-math`, so code built on top of it
+keeps the bit-reproducibility rules.
 
 `sprtzpp doctor` reports the compiled-in features, the NetCDF-C version, MPI
 ranks, OpenMP threads and visible CUDA devices.

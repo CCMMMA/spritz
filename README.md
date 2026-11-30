@@ -45,13 +45,16 @@ adds hybrid MPI + OpenMP + CUDA parallelism. See
 ![Python and C++ implementations](docs/assets/sprtzpp_architecture.svg)
 
 ```bash
-cmake -S src/sprtzpp -B build/sprtzpp -DCMAKE_BUILD_TYPE=Release   # add -DSPRTZPP_ENABLE_CUDA=ON for GPUs
-cmake --build build/sprtzpp -j && ctest --test-dir build/sprtzpp
-build/sprtzpp/sprtzpp run examples/minimal.json --output-dir /tmp/sprtzpp_smoke --interchange netcdf
-OMP_NUM_THREADS=8 mpiexec -n 4 build/sprtzpp/sprtzpp run examples/minimal.json --output-dir /tmp/sprtzpp_mpi --parallel mpi
+src/sprtzpp/install.sh --prefix "$HOME/.local"     # configure, build, test, install; add --cuda for GPUs
+export PATH="$HOME/.local/bin:$PATH"
+sprtzpp doctor                                       # compiled-in NetCDF / MPI / OpenMP / CUDA
+sprtzpp run examples/minimal.json --output-dir /tmp/sprtzpp_smoke --interchange netcdf
+OMP_NUM_THREADS=8 mpiexec -n 4 sprtzpp run examples/minimal.json --output-dir /tmp/sprtzpp_mpi --parallel mpi
 python tools/sprtzpp_compare.py /tmp/sprtz_smoke /tmp/sprtzpp_smoke      # parity check against the Python product
 ```
 
+CMake presets (`cd src/sprtzpp && cmake --preset release`), the installed layout
+and `find_package(sprtzpp)` usage are described in `docs/sprtzpp.md`.
 Both implementations are kept consistent (see `AGENTS.md`): products agree
 within `rtol = atol = 1e-9`, and seeded particle and fire products are
 bit-identical on Linux. Results do not depend on the number of MPI ranks,

@@ -1,0 +1,36 @@
+# CMake package configuration for sprtzpp (installed by `cmake --install`).
+#
+#   find_package(sprtzpp REQUIRED)
+#   target_link_libraries(my_tool PRIVATE sprtzpp::core)
+#
+# The optional dependencies the library was built with are found again here.
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+set(sprtzpp_WITH_NETCDF @SPRTZPP_WITH_NETCDF@)
+set(sprtzpp_WITH_MPI @SPRTZPP_WITH_MPI@)
+set(sprtzpp_WITH_OPENMP @SPRTZPP_WITH_OPENMP@)
+set(sprtzpp_WITH_CUDA @SPRTZPP_WITH_CUDA@)
+
+if(sprtzpp_WITH_MPI)
+  find_dependency(MPI COMPONENTS CXX)
+endif()
+if(sprtzpp_WITH_OPENMP)
+  if(APPLE AND NOT OpenMP_CXX_FLAGS AND EXISTS "@SPRTZPP_OPENMP_LIBRARY@")
+    set(OpenMP_CXX_FLAGS "@SPRTZPP_OPENMP_CXX_FLAGS@")
+    set(OpenMP_CXX_LIB_NAMES "omp")
+    set(OpenMP_omp_LIBRARY "@SPRTZPP_OPENMP_LIBRARY@")
+  endif()
+  find_dependency(OpenMP COMPONENTS CXX)
+endif()
+if(sprtzpp_WITH_CUDA)
+  find_dependency(CUDAToolkit)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/sprtzppTargets.cmake")
+
+set_and_check(sprtzpp_INCLUDE_DIR "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+set(sprtzpp_EXECUTABLE "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_BINDIR@/sprtzpp")
+check_required_components(sprtzpp)
