@@ -132,9 +132,15 @@ squeue -u "${USER}"
 Create the output directory before `sbatch` because SLURM opens the requested
 log files before the script body executes.
 
-SpritzMet divides target rows among ranks and only rank 0 writes the shared
-NetCDF output. Allocating more ranks than target-row work units may add overhead
-without speedup.
+With `--decomposition rows`, SpritzMet divides the target rows of each hour
+among ranks and only rank 0 writes the shared NetCDF output. For a 24-hour
+series, `--decomposition frames` (the `auto` default when there are at least
+as many hours as ranks) gives each rank whole hours instead. That avoids one
+broadcast and gather per hour, and inside a node `--thread-backend processes
+--threads-per-rank N` adds frame workers. Both modes write the serial product.
+`--checkpoint-interval N` (default 6) appends completed hours to the output, and
+`--netcdf-deflate-level 0` removes the rank-0 compression cost on scratch
+storage. Measured scaling is in `docs/performance.md`.
 
 For a multi-node allocation, increase `--nodes` and `--ntasks`; continue using
 `srun` so SLURM launches ranks with the site's configured MPI process manager.

@@ -467,6 +467,37 @@ mpiexec -n 16 sprtz run examples/minimal.json \
   --parallel mpi
 ```
 
+## SpritzWRF → SpritzMet time-frame scheduling
+
+![Frame vs row decomposition](assets/spritzmet_frame_decomposition.svg)
+
+Hourly WRF downscaling (use cases 01 and 03, `sprtzpp spritzmet-wrf`) is
+scheduled over **time frames** by default. Each MPI rank owns a contiguous
+block of `workers` slots in a batch of `ranks × workers` frames, where
+`workers = min(threads per rank, ceil(frames / ranks))`. Every frame is
+downscaled with the serial kernel, so the result is bit-identical to a serial
+run. Rank 0 receives the frames, restores time order, and writes.
+
+| Option | Values | Meaning |
+|---|---|---|
+| `--decomposition` | `auto` (default), `frames`, `rows` | `auto` selects `frames` when there are at least as many frames as MPI ranks, otherwise `rows` (target rows of one frame per rank; rank 0 gathers the raw IDW rows *before* the row-coupled physics). |
+| `--thread-backend` | `serial`, `threads`, `processes`, `auto` | Python: `processes` downscales frames in worker processes; `threads` parallelises the mass-consistency planes inside each frame (NumPy releases the GIL); `auto` uses processes for more than one frame. C++ uses OpenMP over frames (`OMP_NUM_THREADS`). |
+| `--checkpoint-interval` | integer ≥ 0, default `6` | Persist completed frames every N frames (0 = final write only). The first write creates the product atomically (temporary file + rename). Later checkpoints **append** only the new frames to the unlimited `time` dimension, so total output I/O is O(frames). |
+| `--netcdf-deflate-level` | 0–9, default `4` | zlib level of every product variable; 0 disables compression. |
+
+WRF reading stays serial in both implementations because NetCDF-C/HDF5 is not
+thread-safe. If one rank fails (bad input, I/O error), the CLI calls
+`MPI_Abort` (Python `MPIContext.abort`, C++ `Parallel::abort`), so peers do not
+hang in a collective until the scheduler's wall-clock limit.
+
+![Batch pipeline](assets/spritzmet_streaming_pipeline.svg)
+
+Measured scaling, bottlenecks, and tuning advice are in
+[performance.md](performance.md). In short, once the IDW plan is cached and
+checkpoints append, the remaining serial floor is HDF5 zlib compression on
+rank 0. On scratch filesystems, use `--netcdf-deflate-level 0` (or 1), then
+compress the archived product with `nccopy -d 4`.
+
 ## Performance considerations
 
 The dominant cost depends on the backend. Let `R` be receptors, `S` sources, `P` particles, `G` grid cells, `E` Firefront ensemble realizations, `T` time steps, `M` MPI ranks, `C` CPU workers per rank, and `A` the accelerator throughput factor.
@@ -504,6 +535,9 @@ Use these rules of thumb:
 - Keep all model inputs on a filesystem visible to every MPI rank.
 - Write outputs to a job-specific output directory.
 - Compare a small serial and MPI smoke test before launching large jobs.
+- For SpritzMet WRF downscaling, use `--decomposition frames` with one rank
+  per node and `--thread-backend processes` (Python) or `OMP_NUM_THREADS`
+  (C++) inside the node. Benchmark with `tools/sprtz_parallel_benchmark.py`.
 
 ## Validation checklist
 

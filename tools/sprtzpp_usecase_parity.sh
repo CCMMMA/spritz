@@ -25,6 +25,14 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 RESULTS="${1:-${REPO_ROOT}/data/output/sprtzpp_parity}"
 BIN="${SPRTZPP_BIN:?set SPRTZPP_BIN to the sprtzpp executable}"
+# Resolve to an absolute path (MPI launchers and sub-shells change directory)
+# and fail fast instead of recording exit-127 "timings".
+if [[ "${BIN}" != */* ]]; then BIN="$(command -v "${BIN}" || true)"; fi
+[[ -n "${BIN}" && "${BIN}" != /* ]] && BIN="${REPO_ROOT}/${BIN}"
+if [[ -z "${BIN}" || ! -x "${BIN}" ]]; then
+  echo "sprtzpp executable not found: ${SPRTZPP_BIN}" >&2
+  exit 2
+fi
 PY="${PYTHON:-python3}"
 RANKS="${MPI_RANKS:-4}"
 THREADS="${OMP_THREADS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}"
@@ -78,6 +86,23 @@ PY
 read -r -a MPIEXEC_CMD <<< "${MPIEXEC}"
 mpirun_cpp() { "${MPIEXEC_CMD[@]}" -n "${RANKS}" "$@"; }
 
+# py_parallel <case> <script> [args]: Python shared-memory (worker processes)
+# and MPI frame-decomposition runs of a SpritzWRF -> SpritzMet step, each
+# compared with the serial Python product ${RESULTS}/<case>/py.nc.
+py_parallel() {
+  local case_name=$1 script=$2
+  shift 2
+  local d="${RESULTS}/${case_name}"
+  OMP_NUM_THREADS=1 timed "${case_name}" python "procs${THREADS}" "${d}/py_procs.log" "${PY}" "${script}" "$@" \
+    --thread-backend processes --threads-per-rank "${THREADS}" --output "${d}/py_procs.nc"
+  compare "${case_name}" "${d}/py.nc" "${d}/py_procs.nc"
+  if [[ "${PY_MPI}" == 1 ]]; then
+    OMP_NUM_THREADS=1 timed "${case_name}" python "mpi${RANKS}" "${d}/py_mpi.log" mpirun_cpp "${PY}" "${script}" "$@" \
+      --parallel mpi --output "${d}/py_mpi.nc"
+    compare "${case_name}" "${d}/py.nc" "${d}/py_mpi.nc"
+  fi
+}
+
 # ------------------------------------------------------------ use case 01
 uc01() {
   local d="${RESULTS}/uc01" out="data/output/high_resolution_wind_field"
@@ -95,6 +120,8 @@ uc01() {
   fi
   timed uc01 python serial "${d}/py.log" "${PY}" usecases/01_high_resolution_wind_field/demo/step_01_downscale_wind.py \
     "${frames[@]}" "${bbox[@]}" "${cfg[@]}" "${py_terrain[@]}" --output "${d}/py.nc"
+  py_parallel uc01 usecases/01_high_resolution_wind_field/demo/step_01_downscale_wind.py \
+    "${frames[@]}" "${bbox[@]}" "${cfg[@]}" "${py_terrain[@]}"
   OMP_NUM_THREADS=1 timed uc01 cpp serial "${d}/cpp_serial.log" "${BIN}" spritzmet-wrf "${frames[@]}" "${bbox[@]}" "${cfg[@]}" \
     "${terrain[@]}" --output "${d}/cpp_serial.nc"
   OMP_NUM_THREADS="${THREADS}" timed uc01 cpp "openmp${THREADS}" "${d}/cpp_omp.log" "${BIN}" spritzmet-wrf "${frames[@]}" "${bbox[@]}" \
@@ -123,6 +150,7 @@ uc03() {
   local phys=(--advanced-physics --bulk-richardson-number 0.0 --mass-consistency-iterations 80 --mass-consistency-relaxation 0.8)
   timed uc03 python serial "${d}/py.log" "${PY}" usecases/03_satellite_ai_evaluation/demo/step_02_prepare_domain.py \
     "${frames[@]}" "${grid[@]}" "${phys[@]}" --output "${d}/py.nc"
+  py_parallel uc03 usecases/03_satellite_ai_evaluation/demo/step_02_prepare_domain.py "${frames[@]}" "${grid[@]}" "${phys[@]}"
   OMP_NUM_THREADS=1 timed uc03 cpp serial "${d}/cpp_serial.log" "${BIN}" spritzmet-wrf "${frames[@]}" "${grid[@]}" "${phys[@]}" \
     --output "${d}/cpp_serial.nc"
   OMP_NUM_THREADS="${THREADS}" timed uc03 cpp "openmp${THREADS}" "${d}/cpp_omp.log" "${BIN}" spritzmet-wrf "${frames[@]}" "${grid[@]}" \

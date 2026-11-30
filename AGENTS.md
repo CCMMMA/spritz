@@ -22,7 +22,10 @@ Key paths:
 - `src/sprtz/io/` — JSON, legacy-style text, and NetCDF-CF I/O helpers.
 - `src/sprtzpp/` — clean-room C++17 implementation (`sprtzpp`) of SpritzWRF,
   SpritzMet, Spritz Gaussian/particles, SpritzFire and SpritzPost with
-  optional MPI/OpenMP/CUDA; built with CMake, not part of the Python package.
+  optional MPI/OpenMP/CUDA; built with CMake (`CMakePresets.json`,
+  `install.sh`, CMake modules under `cmake/`), not part of the Python package.
+  Keep its install rules, presets, `find_package(sprtzpp)` package and the
+  `examples/consumer` project working when adding sources, headers or options.
 - `.github/workflows/` — CI/CD for the Python suite and `sprtzpp`.
 - `usecases/` — documented runnable didactic use-case folders. Use cases must not be packaged under `src/sprtz/`.
 - `examples/` — minimal stable examples used by docs and tests.

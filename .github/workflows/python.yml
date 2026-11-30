@@ -5,18 +5,27 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
+concurrency:
+  group: python-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
-    name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
+    name: Python ${{ matrix.python-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        include:
+          - os: macos-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,14 +44,74 @@ jobs:
         run: |
           python -m sprtz doctor
           python -m sprtz validate examples/minimal.json
-          python -m sprtz run examples/minimal.json --output-dir /tmp/sprtz_smoke --interchange json
-          python -m sprtz run examples/minimal.json --output-dir /tmp/sprtz_smoke_nc --interchange netcdf
+          python -m sprtz run examples/minimal.json --output-dir "${RUNNER_TEMP}/sprtz_smoke" --interchange json
+          python -m sprtz run examples/minimal.json --output-dir "${RUNNER_TEMP}/sprtz_smoke_nc" --interchange netcdf
       - name: Release hygiene
         run: |
           find . -type d -name __pycache__ -prune -exec rm -rf {} +
           rm -rf .pytest_cache .mypy_cache .ruff_cache build dist
           find . -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete
           python scripts/check_release.py
+
+  parallel:
+    name: Parallel equivalence (MPI + threads + processes)
+    env:
+      # Allow more MPI ranks than runner cores (Open MPI 4 and 5).
+      OMPI_MCA_rmaps_base_oversubscribe: "1"
+      PRTE_MCA_rmaps_default_mapping_policy: ":oversubscribe"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: System MPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libopenmpi-dev openmpi-bin
+      - name: Install
+        run: |
+          python -m pip install -U pip
+          python -m pip install -e ".[dev,netcdf,mpi]"
+      - name: Serial / threads / processes / MPI frames+rows must be bit-identical
+        run: python -m pytest -q tests/test_parallel_equivalence.py tests/test_spritzmet_idw_plan.py
+      - name: MPI smoke (2 ranks)
+        run: |
+          mpiexec --oversubscribe -n 2 python -m sprtz run examples/minimal.json --output-dir "${RUNNER_TEMP}/sprtz_smoke_mpi" --parallel mpi --interchange json
+      - name: Parallel benchmark (small synthetic WRF)
+        run: |
+          python tools/sprtz_parallel_benchmark.py --output-dir "${RUNNER_TEMP}/bench" \
+            --hours 4 --nx 61 --ny 51 --workers 2 --ranks 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: python-parallel-benchmark
+          path: ${{ runner.temp }}/bench/benchmark.*
+
+  usecase-pipelines:
+    name: Offline use-case pipelines
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: |
+          python -m pip install -U pip
+          python -m pip install -e ".[dev,netcdf,viz]"
+      - name: Offline pipelines (synthetic inputs only, no network)
+        env:
+          PYTHON: python
+          SPRTZ_DATA_ROOT: ${{ runner.temp }}/data
+        run: |
+          for uc in 04_production_incidents 06_wildfire_fire_spread 07_wildfire_fire_and_smoke \
+                    09_gpu_accelerated_spread 10_backward_plume_origin 11_backward_fire_origin; do
+            echo "::group::${uc}"
+            bash "usecases/${uc}/pipeline/pipeline.sh"
+            echo "::endgroup::"
+          done
 
   serial-without-optional-deps:
     name: Serial fallback (no netCDF4/MPI/matplotlib)
@@ -56,3 +125,4 @@ jobs:
           python -m pip install -U pip
           python -m pip install -e . pytest
           python -m sprtz run examples/minimal.json --output-dir /tmp/sprtz_smoke --interchange json
+          python -m pytest -q tests/test_spritzmet_idw_plan.py

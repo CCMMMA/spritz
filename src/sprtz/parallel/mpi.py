@@ -48,6 +48,15 @@ class MPIContext:
     def partition(self, n_items: int) -> range:
         return partition_indices(n_items, self.size, self.rank)
 
+    def abort(self, errorcode: int = 1) -> None:
+        """Terminate every rank after a rank-local failure.
+
+        Without this, a rank that raises while its peers wait in a collective
+        leaves the job hanging until the scheduler's wall-clock limit.
+        """
+        if self.enabled and self.comm is not None and self.size > 1:
+            self.comm.Abort(errorcode)
+
     def allgather(self, value: T) -> list[T]:
         if self.enabled and self.comm is not None:
             return list(self.comm.allgather(value))

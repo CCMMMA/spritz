@@ -252,6 +252,22 @@ MPLBACKEND=Agg python tools/plotter.py render3d \
   --output output/wildfire_case/model_compare/particles/concentration_3d_animation.gif
 ```
 
+Example animations rendered from the use-case products:
+
+| UC01 diagnostic 10 m wind speed (24 h) | UC02 Gaussian puff concentration field |
+|---|---|
+| ![UC01 10 m wind](assets/animations/uc01_wind_speed_24h.gif) | ![UC02 puff](assets/animations/uc02_puff_concentration_field.gif) |
+
+```bash
+python tools/plotter.py data/output/high_resolution_wind_field/wind.nc -v wind_speed_10m \
+  --animate --dpi 80 --width 8.5 --height 6 --vector-density 22 \
+  -o docs/assets/animations/uc01_wind_speed_24h.gif
+```
+
+SpritzMet products store `time` as an unlimited (record) dimension, so
+checkpointed runs can append frames. Reading, frame selection
+(`--time-index`), and animations are unaffected.
+
 ## Coastlines
 
 When Cartopy is installed and local Natural Earth data are available, the plotter

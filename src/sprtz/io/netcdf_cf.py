@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -165,9 +166,19 @@ def cf_time_units(value: Any) -> str | None:
     return f"seconds since {dt:%Y-%m-%d %H:%M:%S} UTC"
 
 
-def write_cf_time_coordinate(ds: Any, datetimes: list[Any] | tuple[Any, ...] | np.ndarray | None = None) -> Any:
-    """Create a CF-compliant time coordinate when absolute UTC times are known."""
-    ntime = len(ds.dimensions["time"])
+def write_cf_time_coordinate(
+    ds: Any,
+    datetimes: list[Any] | tuple[Any, ...] | np.ndarray | None = None,
+    *,
+    ntime: int | None = None,
+) -> Any:
+    """Create a CF-compliant time coordinate when absolute UTC times are known.
+
+    ``ntime`` is required when ``time`` is an unlimited dimension that has
+    not been written yet (its current length is zero).
+    """
+    if ntime is None:
+        ntime = len(ds.dimensions["time"])
     time = ds.createVariable("time", "f8", ("time",))
     time.standard_name = "time"
     time.long_name = "time"
@@ -183,17 +194,17 @@ def write_cf_time_coordinate(ds: Any, datetimes: list[Any] | tuple[Any, ...] | n
         if len(padded) < ntime:
             padded.extend([padded[-1]] * (ntime - len(padded)))
         values = [(value - base).total_seconds() for value in padded]
-        time[:] = np.asarray(values, dtype=float)
+        time[0:ntime] = np.asarray(values, dtype=float)
         time_dt = ds.createVariable("time_datetime", str, ("time",))
         time_dt.long_name = "ISO-8601 UTC time"
-        time_dt[:] = np.asarray(
+        time_dt[0:ntime] = np.asarray(
             [value.isoformat(timespec="seconds").replace("+00:00", "Z") for value in padded],
             dtype=object,
         )
     else:
         time.units = "seconds since 1970-01-01 00:00:00 UTC"
         time.comment = "No absolute UTC datetime was available; value is an ordinal timestep."
-        time[:] = np.arange(ntime, dtype=float)
+        time[0:ntime] = np.arange(ntime, dtype=float)
     return time
 
 
@@ -363,6 +374,26 @@ def _field_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return marked or rows
 
 
+
+# zlib level of the dense (time, field_z, field_y, field_x) fields.  Level 2
+# compresses UC02 concentration maps 2.3x faster than level 4 for about 5 %
+# larger files; the C++ writer uses the same level (DENSE_FIELD_DEFLATE_LEVEL).
+DENSE_FIELD_COMPLEVEL = 2
+
+
+def _dense_field_chunks(ds: Any) -> tuple[int, int, int, int]:
+    """HDF5 chunk shape for (time, field_z, field_y, field_x) fields.
+
+    One chunk per (time, level) horizontal map: streamed writers emit one
+    time step at a time, so every chunk is compressed exactly once, and
+    plotting reads one level map without decompressing other times.  The
+    library default spans several time steps, which forces a decompress /
+    recompress cycle of earlier chunks on every streamed write.  The C++
+    writer (``def_field_vars`` in ``src/sprtzpp/src/netcdf_cf.cpp``) uses
+    the same chunk shape.
+    """
+    return (1, 1, max(1, len(ds.dimensions["field_y"])), max(1, len(ds.dimensions["field_x"])))
+
 def _concentration_field(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     selected = _field_rows(rows)
     if not selected:
@@ -457,9 +488,16 @@ class DenseConcentrationWriter:
         surface_altitude: Any | None = None,
         land_cover: Any | None = None,
         datetimes: dict[float, str] | None = None,
+        asynchronous: bool = True,
     ) -> None:
         if not available():
             raise DataFormatError("direct dense NetCDF concentration writing requires netCDF4")
+        # One background writer thread with at most one outstanding frame, as
+        # in the C++ writer: compressing frame t overlaps computing frame t+1
+        # (netCDF4 releases the GIL inside the HDF5 calls).  NetCDF calls stay
+        # serialized and frames are written in order.
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sprtz-nc-writer") if asynchronous else None
+        self._pending: Future[None] | None = None
         from netCDF4 import Dataset  # type: ignore
 
         self.path = Path(path)
@@ -591,7 +629,14 @@ class DenseConcentrationWriter:
             ("dry_flux_field", "g m-2 s-1", "gridded dry deposition flux"),
             ("wet_flux_field", "g m-2 s-1", "gridded wet deposition flux"),
         ]:
-            var = ds.createVariable(name, "f8", ("time", "field_z", "field_y", "field_x"), zlib=True)
+            var = ds.createVariable(
+                name,
+                "f8",
+                ("time", "field_z", "field_y", "field_x"),
+                zlib=True,
+                complevel=DENSE_FIELD_COMPLEVEL,
+                chunksizes=_dense_field_chunks(ds),
+            )
             var.units = units
             var.long_name = long_name
             coordinates = "time field_z field_y field_x"
@@ -611,21 +656,55 @@ class DenseConcentrationWriter:
         receptor_rows: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     ) -> None:
         ti = self._time_index[float(time_value)]
-        self.ds.variables["concentration_field"][ti, :, :, :] = np.asarray(concentration, dtype=float)
-        self.ds.variables["dry_flux_field"][ti, :, :, :] = np.asarray(dry_flux, dtype=float)
-        self.ds.variables["wet_flux_field"][ti, :, :, :] = np.asarray(wet_flux, dtype=float)
+        # Copies decouple the queued frame from arrays the caller may reuse.
+        frame = (
+            ti,
+            np.array(concentration, dtype=float, copy=True),
+            np.array(dry_flux, dtype=float, copy=True),
+            np.array(wet_flux, dtype=float, copy=True),
+            [dict(row) for row in receptor_rows],
+        )
+        if getattr(self, "_executor", None) is None:
+            self._write_frame(*frame)
+            return
+        self._wait_pending()
+        self._pending = self._executor.submit(self._write_frame, *frame)
+
+    def _write_frame(
+        self,
+        ti: int,
+        concentration: np.ndarray,
+        dry_flux: np.ndarray,
+        wet_flux: np.ndarray,
+        receptor_rows: list[dict[str, Any]],
+    ) -> None:
+        self.ds.variables["concentration_field"][ti, :, :, :] = concentration
+        self.ds.variables["dry_flux_field"][ti, :, :, :] = dry_flux
+        self.ds.variables["wet_flux_field"][ti, :, :, :] = wet_flux
         if receptor_rows:
             for ri, row in enumerate(receptor_rows):
                 self.ds.variables["concentration"][ti, ri] = float(row.get("concentration", 0.0))
                 self.ds.variables["dry_flux"][ti, ri] = float(row.get("dry_flux", 0.0))
                 self.ds.variables["wet_flux"][ti, ri] = float(row.get("wet_flux", 0.0))
-        # Make every completed time frame visible to readers and durable before
-        # the model reports progress.  netCDF4 may otherwise retain variable
-        # assignments in library buffers until the dataset is closed.
+        # Make every completed time frame visible to readers and durable.  With
+        # the asynchronous writer a frame is durable at the latest when the
+        # next frame is submitted or the writer is closed.
         self.ds.sync()
 
+    def _wait_pending(self) -> None:
+        pending, self._pending = getattr(self, "_pending", None), None
+        if pending is not None:
+            pending.result()
+
     def close(self) -> None:
-        self.ds.close()
+        try:
+            self._wait_pending()
+        finally:
+            if getattr(self, "_executor", None) is not None:
+                self._executor.shutdown(wait=True)
+                self._executor = None
+            if self.ds.isopen():
+                self.ds.close()
 
     def __enter__(self) -> "DenseConcentrationWriter":
         return self
@@ -835,6 +914,8 @@ def write_cf_concentration(path: str | Path, rows: list[dict[str, Any]]) -> None
                     "f8",
                     ("time", "field_z", "field_y", "field_x"),
                     zlib=True,
+                    complevel=DENSE_FIELD_COMPLEVEL,
+                    chunksizes=_dense_field_chunks(ds),
                 )
                 var.units = units
                 var.long_name = long_name

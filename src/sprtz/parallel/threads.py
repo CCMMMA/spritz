@@ -53,3 +53,42 @@ def get_thread_context(mode: ThreadMode = "auto", workers: int | None = None) ->
     if normalized == "auto":
         normalized = "threads" if selected > 1 else "serial"
     return ThreadContext(normalized, selected)
+
+
+# Rank-local worker threads for NumPy kernels that split independent slabs
+# (for example the per-(time, level) planes of the SpritzMet mass-consistency
+# solver).  NumPy releases the GIL inside large array operations, so these
+# threads run concurrently.  The default of one thread keeps serial runs
+# unchanged; results never depend on the thread count because every slab is
+# computed with the same operations in the same order.
+_KERNEL_THREADS = 1
+
+
+def set_kernel_threads(workers: int | None) -> int:
+    """Set the rank-local kernel thread count and return the previous one."""
+    global _KERNEL_THREADS
+    previous = _KERNEL_THREADS
+    _KERNEL_THREADS = max(1, int(workers or 1))
+    return previous
+
+
+def kernel_threads() -> int:
+    """Return the rank-local kernel thread count (1 means serial)."""
+    return _KERNEL_THREADS
+
+
+def map_slabs(fn: Callable[[slice], None], n_items: int, workers: int | None = None) -> None:
+    """Call ``fn`` on contiguous slices covering ``range(n_items)``.
+
+    Runs serially for one worker or one item; otherwise on a thread pool with
+    at most ``workers`` balanced slices.
+    """
+    count = max(1, min(int(workers or kernel_threads()), n_items))
+    if count <= 1:
+        fn(slice(0, n_items))
+        return
+    bounds = [n_items * index // count for index in range(count + 1)]
+    slices = [slice(bounds[index], bounds[index + 1]) for index in range(count)]
+    with ThreadPoolExecutor(max_workers=count, thread_name_prefix="sprtz-kernel") as pool:
+        for future in [pool.submit(fn, item) for item in slices]:
+            future.result()

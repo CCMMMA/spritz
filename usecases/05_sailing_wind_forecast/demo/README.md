@@ -28,6 +28,17 @@ seconds for scripting convenience. Wind variables are written as
 `eastward_wind(time,z,y,x)`, `northward_wind(time,z,y,x)`,
 `wind_speed(time,z,y,x)`, and `wind_from_direction(time,z,y,x)`.
 
+Product layout: the gridded fields live in the NetCDF-CF sidecar
+(`sailing_wind.nc`, one compressed chunk per `(time, z)` map, plus
+`gust_speed`). The JSON product is a compact manifest with the axes, `shape`,
+per-field `summary` statistics, `netcdf_path` and `arrays` (`netcdf` or
+`json`). Use `--json-arrays always` to embed the full arrays as nested lists
+as well. `auto` (the default) embeds them only for grids of up to 2,000,000
+points or when netCDF4 is missing; `never` requires netCDF4. The default race
+box has about 44.5 million points per field, which previously produced a 4 GB
+JSON file and a 218 s run. The manifest form takes about 18 s with
+bit-identical NetCDF values.
+
 Default race-area polygon:
 
 ```json

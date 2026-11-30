@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+import contextlib
+from dataclasses import dataclass
 import importlib.util
 import logging
 import math
@@ -23,7 +27,14 @@ from datetime_args import parse_script_datetime, script_datetime_to_date_and_hou
 from sprtz.config import config_defaults
 from sprtz.logging import configure_logging
 from sprtz.models import spritzmet, spritzwrf
-from sprtz.parallel import get_mpi_context, get_parallel_context
+from sprtz.parallel import (
+    ThreadContext,
+    get_mpi_context,
+    get_parallel_context,
+    get_thread_context,
+    kernel_threads,
+    set_kernel_threads,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -656,6 +667,69 @@ def _load_wrf_field(
 
 
 
+DEFAULT_CHECKPOINT_INTERVAL = 6
+
+
+def _deflate_level_arg(value: str) -> int:
+    try:
+        return spritzmet.validate_deflate_level(int(value))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+FRAME_DECOMPOSITIONS = ("auto", "frames", "rows")
+
+
+def _frame_decomposition(requested: str | None, n_frames: int, mpi_size: int) -> str:
+    """Resolve the time-frame work decomposition.
+
+    ``frames`` gives whole time frames to MPI ranks and rank-local workers
+    (embarrassingly parallel, one gather per batch).  ``rows`` splits the
+    target rows of every frame across ranks.  ``auto`` picks ``frames``
+    whenever there are at least as many frames as MPI ranks.  Other
+    decomposition names accepted by the shared CLI map to ``auto``.
+    """
+    mode = (requested or "auto").lower()
+    if mode not in FRAME_DECOMPOSITIONS:
+        mode = "auto"
+    if mode == "auto":
+        return "frames" if n_frames >= mpi_size else "rows"
+    return mode
+
+
+@dataclass(frozen=True)
+class _FrameTask:
+    index: int
+    wrf_path: Path | None
+    time_index: int | None
+    load_kwargs: dict[str, Any]
+    downscale_kwargs: dict[str, Any]
+    require_cf: bool
+
+
+def _downscale_frame_task(task: _FrameTask) -> spritzmet.LocalMeteorology:
+    """Load and downscale one WRF time frame with the serial kernel.
+
+    Module-level so that the ``processes`` backend can pickle it.
+    """
+    wrf = _load_wrf_field(task.wrf_path, time_index=task.time_index, **task.load_kwargs)
+    _require_cf_valid_time_for_netcdf(wrf, prefer_netcdf=task.require_cf)
+    return spritzmet.downscale_wrf_to_local_grid(wrf, parallel="serial", **task.downscale_kwargs)
+
+
+@contextlib.contextmanager
+def _frame_executor(thread_ctx: ThreadContext, workers: int) -> Iterator[Executor | None]:
+    """Keep one worker pool for the whole run (process start-up is costly)."""
+    if workers <= 1:
+        yield None
+        return
+    executor: Executor
+    if thread_ctx.mode == "processes":
+        executor = ProcessPoolExecutor(max_workers=workers)
+    else:
+        executor = ThreadPoolExecutor(max_workers=workers)
+    with executor:
+        yield executor
+
+
 def run_workflow(
     args: argparse.Namespace,
     download_date: str | None,
@@ -672,6 +746,9 @@ def run_workflow(
             raise ValueError("--mass-consistency-iterations must be non-negative")
         if not 0.0 < args.mass_consistency_relaxation <= 1.0:
             raise ValueError("--mass-consistency-relaxation must be in (0, 1]")
+    spritzmet.validate_deflate_level(getattr(args, "netcdf_deflate_level", spritzmet.DEFAULT_NETCDF_DEFLATE_LEVEL))
+    if getattr(args, "checkpoint_interval", 0) is not None and int(getattr(args, "checkpoint_interval", 0)) < 0:
+        raise ValueError("--checkpoint-interval must be non-negative")
     _teach("this script is scenario orchestration; numerical work stays in sprtz.models.spritzwrf and sprtz.models.spritzmet")
     center_lat, center_lon, nx, ny, requested_bounds = _resolve_grid(args)
     vertical_levels_m = _parse_vertical_levels_m(args.field_z_levels)
@@ -764,57 +841,139 @@ def run_workflow(
     met_items: list[spritzmet.LocalMeteorology] = []
     fmt = "NetCDF-CF" if not args.json else "json"
     previous_frame: spritzmet.LocalMeteorology | None = None
-    for frame_index, (wrf_path, source_time_index) in enumerate(frame_specs):
-        wrf = None
-        if mpi_ctx.is_root:
-            wrf = _load_wrf_field(
-                wrf_path, time_index=source_time_index, level_index=args.level_index,
-                vertical_levels_m=vertical_levels_m, allow_synthetic=args.allow_synthetic,
-                center_lat=center_lat, center_lon=center_lon,
-            )
-            _require_cf_valid_time_for_netcdf(wrf, prefer_netcdf=not args.json)
-        wrf = mpi_ctx.bcast(wrf)
-        frame = spritzmet.downscale_wrf_to_local_grid(
-            wrf,
-            center_lat=center_lat,
-            center_lon=center_lon,
-            nx=nx,
-            ny=ny,
-            dx_m=args.dx,
-            dy_m=args.dy,
-            dem_elevation_m=dem_elevation_m,
-            land_cover=land_cover,
-            terrain_input_metadata=terrain_metadata,
-            downscaling_mode=args.downscaling_mode,
-            station_measurements=station_measurements,
-            parallel=args.parallel,
-            physics_options=physics_options,
-        )
-        if mpi_ctx.is_root:
-            new_frames = (
-                _interpolate_frames(previous_frame, frame, args.temporal_resolution_s)
-                if previous_frame is not None and args.temporal_resolution_s is not None
-                else [frame]
-            )
-            met_items.extend(new_frames)
-            previous_frame = frame
-        # Persist every completed time frame. Rewriting the accumulated product
-        # keeps the on-disk file CF-valid and readable if a later frame fails.
-        # In MPI runs every rank computes and gathers, but only rank 0 writes
-        # the shared output.
-        if mpi_ctx.is_root:
-            partial_met = _combine_local_meteorology(met_items) if len(met_items) > 1 else frame
-            fmt = spritzmet.write_local_meteorology(
-                args.output,
-                partial_met,
-                prefer_netcdf=not args.json,
-            )
-            LOGGER.info(
-                "step 4/4 output: persisted completed time frame %s/%s to %s",
-                frame_index + 1,
-                len(frame_specs),
-                args.output,
-            )
+    load_kwargs = {
+        "level_index": args.level_index,
+        "vertical_levels_m": vertical_levels_m,
+        "allow_synthetic": args.allow_synthetic,
+        "center_lat": center_lat,
+        "center_lon": center_lon,
+    }
+    downscale_kwargs = {
+        "center_lat": center_lat,
+        "center_lon": center_lon,
+        "nx": nx,
+        "ny": ny,
+        "dx_m": args.dx,
+        "dy_m": args.dy,
+        "dem_elevation_m": dem_elevation_m,
+        "land_cover": land_cover,
+        "terrain_input_metadata": terrain_metadata,
+        "downscaling_mode": args.downscaling_mode,
+        "station_measurements": station_measurements,
+        "physics_options": physics_options,
+    }
+    thread_mode = getattr(args, "thread_backend", "serial") or "serial"
+    thread_ctx = get_thread_context(thread_mode, getattr(args, "threads_per_rank", None))
+    if thread_mode == "auto" and thread_ctx.active:
+        # Whole-frame tasks hold the GIL between NumPy calls, so "auto" runs
+        # several frames on worker processes and a single frame on kernel
+        # threads.
+        thread_ctx = ThreadContext("processes" if len(frame_specs) > 1 else "threads", thread_ctx.workers)
+    decomposition = _frame_decomposition(getattr(args, "decomposition", "auto"), len(frame_specs), mpi_ctx.size)
+    # "processes" parallelises whole frames; "threads" parallelises the
+    # NumPy kernels inside each frame (set_kernel_threads).
+    frame_processes = decomposition == "frames" and thread_ctx.active and thread_ctx.mode == "processes"
+    # Cap the frame workers at the frames each rank owns (ceil), so short
+    # series never start idle workers; sprtzpp applies the same rule.
+    frames_per_rank = -(-len(frame_specs) // max(1, mpi_ctx.size))
+    workers = max(1, min(thread_ctx.workers, frames_per_rank)) if frame_processes else 1
+    set_kernel_threads(thread_ctx.workers if thread_ctx.active and thread_ctx.mode == "threads" else 1)
+    batch_size = mpi_ctx.size * workers if decomposition == "frames" else 1
+    checkpoint_interval = max(0, int(getattr(args, "checkpoint_interval", DEFAULT_CHECKPOINT_INTERVAL) or 0))
+    _teach(
+        "time-frame scheduling: decomposition=%s, mpi_ranks=%s, frame_processes_per_rank=%s, kernel_threads=%s, frames=%s, checkpoint_interval=%s",
+        decomposition,
+        mpi_ctx.size,
+        workers,
+        kernel_threads(),
+        len(frame_specs),
+        checkpoint_interval or "final-only",
+    )
+    require_cf = not args.json
+    since_checkpoint = 0
+    written = 0
+    with _frame_executor(thread_ctx, workers) as pool:
+        for batch_start in range(0, len(frame_specs), batch_size):
+            batch = frame_specs[batch_start:batch_start + batch_size]
+            if decomposition == "frames":
+                # Each rank owns a contiguous block of `workers` frames in the
+                # batch and downscales whole frames with the serial kernel, so
+                # every frame is bit-identical to a serial run.  Rank 0 then
+                # receives the frames and restores the time order.
+                own = [
+                    (batch_start + slot, spec)
+                    for slot, spec in enumerate(batch)
+                    if slot // workers == mpi_ctx.rank
+                ]
+                tasks = [
+                    _FrameTask(index, spec[0], spec[1], load_kwargs, downscale_kwargs, require_cf)
+                    for index, spec in own
+                ]
+                computed = list(pool.map(_downscale_frame_task, tasks)) if pool is not None and len(tasks) > 1 else [
+                    _downscale_frame_task(task) for task in tasks
+                ]
+                pairs = [(task.index, frame) for task, frame in zip(tasks, computed)]
+                if mpi_ctx.enabled:
+                    gathered = mpi_ctx.gather(pairs)
+                    pairs = [pair for part in (gathered or []) for pair in part]
+                batch_frames = [frame for _, frame in sorted(pairs, key=lambda pair: pair[0])]
+                if mpi_ctx.enabled:
+                    for frame in batch_frames:
+                        frame.downscaling_metadata["parallel"] = "mpi-frames"
+            else:
+                # Row decomposition: rank 0 reads the frame, every rank
+                # downscales its target rows and rank 0 gathers the rows.
+                wrf_path, source_time_index = batch[0]
+                wrf = None
+                if mpi_ctx.is_root:
+                    wrf = _load_wrf_field(wrf_path, time_index=source_time_index, **load_kwargs)
+                    _require_cf_valid_time_for_netcdf(wrf, prefer_netcdf=require_cf)
+                wrf = mpi_ctx.bcast(wrf)
+                frame = spritzmet.downscale_wrf_to_local_grid(wrf, parallel=args.parallel, **downscale_kwargs)
+                batch_frames = [frame] if mpi_ctx.is_root else []
+            if not mpi_ctx.is_root:
+                continue
+            for frame in batch_frames:
+                new_frames = (
+                    _interpolate_frames(previous_frame, frame, args.temporal_resolution_s)
+                    if previous_frame is not None and args.temporal_resolution_s is not None
+                    else [frame]
+                )
+                met_items.extend(new_frames)
+                previous_frame = frame
+            since_checkpoint += len(batch_frames)
+            done = batch_start + len(batch)
+            last_batch = done >= len(frame_specs)
+            # Persist completed frames.  Intermediate checkpoints keep a
+            # CF-valid partial product on disk if a later frame fails; they
+            # are spaced by --checkpoint-interval.  Only rank 0 writes shared
+            # output.
+            if last_batch or (checkpoint_interval and since_checkpoint >= checkpoint_interval):
+                # The first write creates the product atomically; later
+                # checkpoints append only the new frames (O(frames) I/O in
+                # total) and fall back to a full rewrite if appending is not
+                # possible.  Values are identical either way.
+                appended = require_cf and written > 0 and spritzmet.append_local_meteorology(
+                    args.output,
+                    _combine_local_meteorology(met_items[written:]),
+                    start=written,
+                    source=";".join(item.source for item in met_items),
+                )
+                if not appended:
+                    fmt = spritzmet.write_local_meteorology(
+                        args.output,
+                        _combine_local_meteorology(met_items) if len(met_items) > 1 else met_items[0],
+                        prefer_netcdf=require_cf,
+                        deflate_level=getattr(args, "netcdf_deflate_level", spritzmet.DEFAULT_NETCDF_DEFLATE_LEVEL),
+                    )
+                written = len(met_items)
+                since_checkpoint = 0
+                LOGGER.info(
+                    "step 4/4 output: persisted completed time frame %s/%s to %s",
+                    done,
+                    len(frame_specs),
+                    args.output,
+                )
     if not mpi_ctx.is_root:
         return WindDownscalingResult(Path(args.output), nx, ny, args.dx, args.dy, center_lat, center_lon, "mpi-rank-local", fmt, component=component)
     met = _combine_local_meteorology(met_items) if len(met_items) > 1 else met_items[0]
@@ -937,9 +1096,28 @@ def build_parser(description: str | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--gpu-backend", choices=["numpy", "auto", "cupy", "cuda", "mlx", "metal"], default="numpy", help="optional array accelerator backend")
     parser.add_argument(
         "--decomposition",
-        choices=["auto", "rows", "tiles", "receptors", "sources", "particles", "realizations"],
+        choices=["auto", "frames", "rows", "tiles", "receptors", "sources", "particles", "realizations"],
         default="auto",
-        help="preferred work decomposition strategy",
+        help=(
+            "time-frame work decomposition: 'frames' gives whole WRF time frames to MPI ranks and "
+            "--thread-backend workers, 'rows' splits each frame's target rows across MPI ranks, "
+            "'auto' (default) uses frames when there are at least as many frames as ranks"
+        ),
+    )
+    parser.add_argument(
+        "--netcdf-deflate-level",
+        type=_deflate_level_arg,
+        default=4,
+        help="zlib level 0-9 of the NetCDF-CF product (default 4; 0 disables compression and writes large grids much faster)",
+    )
+    parser.add_argument(
+        "--checkpoint-interval",
+        type=int,
+        default=DEFAULT_CHECKPOINT_INTERVAL,
+        help=(
+            "rewrite the partial output after at least this many completed frames "
+            f"(default {DEFAULT_CHECKPOINT_INTERVAL}; 0 writes only the final product; 1 checkpoints every frame)"
+        ),
     )
     parser.add_argument(
         "--station-measurements",
@@ -993,6 +1171,12 @@ def main(
         result = run_workflow(args, download_date, download_cycle_hour, component=component)
     except UseCaseDependencyError as exc:
         parser.error(str(exc))
+    except Exception:
+        if parallel_ctx.mpi.size > 1:
+            # Abort the whole MPI job: peers may already wait in a collective.
+            LOGGER.exception("rank %d failed; aborting MPI job", parallel_ctx.mpi.rank)
+            parallel_ctx.mpi.abort(1)
+        raise
     LOGGER.info("%s", result.as_dict())
     return 0
 

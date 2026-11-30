@@ -1,0 +1,50 @@
+{
+  "host": "sunbow",
+  "machine": "x86_64",
+  "system": "Linux-7.0.0-43-generic-x86_64-with-glibc2.39",
+  "cpu_count": 12,
+  "python": "3.12.16",
+  "grid": {
+    "nx": 241,
+    "ny": 201,
+    "dx_m": 250.0,
+    "hours": 24,
+    "wrf_nx": 80,
+    "wrf_ny": 80
+  },
+  "results": [
+    {
+      "label": "python-serial-r1-w1",
+      "implementation": "python",
+      "mode": "serial",
+      "ranks": 1,
+      "workers": 1,
+      "seconds": 5.829636469017714,
+      "exit_code": 0,
+      "speedup": 1.0,
+      "parity": "reference"
+    },
+    {
+      "label": "python-mpi-frames-r8-w1",
+      "implementation": "python",
+      "mode": "mpi-frames",
+      "ranks": 8,
+      "workers": 1,
+      "seconds": 7.841377747943625,
+      "exit_code": 0,
+      "speedup": 0.7434454322196781,
+      "parity": "ok"
+    },
+    {
+      "label": "cpp-mpi-frames-r8-w1",
+      "implementation": "cpp",
+      "mode": "mpi-frames",
+      "ranks": 8,
+      "workers": 1,
+      "seconds": 6.375852830009535,
+      "exit_code": 0,
+      "speedup": 0.9143304628330006,
+      "parity": "ok"
+    }
+  ]
+}

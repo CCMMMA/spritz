@@ -545,23 +545,36 @@ def _grid_receptors(config: SuiteConfig, z_levels: tuple[float, ...] | None = No
     grid = Grid(**asdict(config.grid))
     levels = z_levels if z_levels is not None else (0.0,)
     transformer = _grid_geographic_transformer(config)
+    xs = [float(x) for x in grid.x]
+    ys = [float(y) for y in grid.y]
+    # Geographic coordinates depend on (x, y) only: transform every grid
+    # node once with one vectorised PROJ call (per-point results are the
+    # same as scalar calls) and reuse them for every vertical level.
+    lonlat: list[list[tuple[float | None, float | None]]]
+    if transformer is not None:
+        gx, gy = np.meshgrid(np.asarray(xs, dtype=float), np.asarray(ys, dtype=float))
+        lon_grid, lat_grid = transformer.transform(gx, gy)
+        lon_rows = np.asarray(lon_grid, dtype=float).tolist()
+        lat_rows = np.asarray(lat_grid, dtype=float).tolist()
+        lonlat = [list(zip(lon_row, lat_row)) for lon_row, lat_row in zip(lon_rows, lat_rows)]
+    else:
+        lonlat = [[(None, None)] * len(xs) for _ in ys]
+    single = len(levels) == 1
     receptors: list[Receptor] = []
     for iz, z_value in enumerate(levels):
-        for iy, y in enumerate(grid.y):
-            for ix, x in enumerate(grid.x):
-                receptor_id = f"G{iy}_{ix}" if len(levels) == 1 else f"G{iz}_{iy}_{ix}"
-                latitude = None
-                longitude = None
-                if transformer is not None:
-                    longitude, latitude = transformer.transform(float(x), float(y))
+        z = float(z_value)
+        for iy, y in enumerate(ys):
+            row = lonlat[iy]
+            for ix, x in enumerate(xs):
+                longitude, latitude = row[ix]
                 receptors.append(
                     Receptor(
-                        id=receptor_id,
-                        x=float(x),
-                        y=float(y),
-                        z=float(z_value),
-                        latitude=None if latitude is None else float(latitude),
-                        longitude=None if longitude is None else float(longitude),
+                        id=f"G{iy}_{ix}" if single else f"G{iz}_{iy}_{ix}",
+                        x=x,
+                        y=y,
+                        z=z,
+                        latitude=latitude,
+                        longitude=longitude,
                     )
                 )
     return tuple(receptors)

@@ -1,0 +1,11 @@
+label,implementation,mode,ranks,workers,seconds,exit_code,speedup,parity
+python-serial-r1-w1,python,serial,1,1,5.843856838066131,0,1.0,reference
+python-processes-r1-w12,python,processes,1,12,5.711838057031855,0,1.02311318698396,ok
+python-threads-r1-w12,python,threads,1,12,5.31932564091403,0,1.098608589238761,ok
+python-mpi-frames-r4-w1,python,mpi-frames,4,1,7.60963154793717,0,0.7679552947146688,ok
+python-mpi-rows-r4-w1,python,mpi-rows,4,1,7.560261726030149,0,0.7729701761442468,ok
+cpp-serial-r1-w1,cpp,serial,1,1,5.10467279504519,0,1.1448053719992444,ok
+cpp-openmp-r1-w12,cpp,openmp,1,12,4.122183688916266,0,1.4176604632586127,ok
+cpp-mpi-frames-r4-w1,cpp,mpi-frames,4,1,6.538998592994176,0,0.8936929340109029,ok
+cpp-mpi-rows-r4-w1,cpp,mpi-rows,4,1,7.192641460918821,0,0.8124771504069396,ok
+cpp-hybrid-r4-w3,cpp,hybrid,4,3,6.227050209068693,0,0.9384630991983166,ok

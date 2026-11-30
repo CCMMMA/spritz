@@ -158,11 +158,20 @@ WRF/CF time metadata such as `Times`, CF `time` units, or explicit global time
 attributes. It does not infer datetimes from WRF filenames. SpritzMet propagates
 that selected UTC datetime to the local NetCDF-CF `time(time)` coordinate.
 
-The shared WRF workflow processes source time frames as a stream. Rank 0 opens
-one source frame, broadcasts that frame to the MPI workers, and releases it
-before opening the next frame; input files are never opened independently by
-worker ranks. Completed row partitions are gathered only on rank 0, which is
-also the only rank that writes NetCDF, JSON, or CALMET output.
+The shared WRF workflow processes source time frames as a stream, in batches
+of `ranks × workers` frames. With `--decomposition frames` (the `auto` default
+when there are enough frames), each rank or worker opens and downscales whole
+frames with the serial kernel, and rank 0 receives them in time order. With
+`--decomposition rows`, rank 0 opens one source frame, broadcasts it to the MPI
+workers, and gathers the interpolated row slabs before applying the
+row-coupled physics and terrain operators. In both modes the product is
+identical to a serial run, and rank 0 is the only rank that writes NetCDF,
+JSON, or CALMET output. Completed frames are persisted every
+`--checkpoint-interval` frames (default 6; 0 writes only at the end). The first
+write is atomic, and later checkpoints append to the unlimited `time` dimension.
+`--netcdf-deflate-level` (0–9, default 4) trades file size for write speed.
+Scheduling diagrams and measured scaling are in
+[parallelization.md](parallelization.md) and [performance.md](performance.md).
 
 Use `--temporal-resolution-s 900` for 15-minute output, or another positive
 cadence. SpritzMet linearly interpolates vector components, precipitation, and
@@ -182,7 +191,9 @@ variables are stored as `eastward_wind(time,z,y,x)` and
 `precipitation_rate(time,y,x)`. Diagnostic 2 m scalar fields are stored as
 `temperature_2m_c(time,y,x)` and `relative_humidity_2m(time,y,x)`. Products
 with a physical valid time include a
-CF `time(time)` coordinate with absolute UTC units. JSON fallback uses the same
+CF `time(time)` coordinate with absolute UTC units. `time` is an unlimited
+(record) dimension, so checkpointed runs append frames in place. Map variables
+are chunked as one `(y, x)` map per chunk. JSON fallback uses the same
 logical dimensionality for WRF-derived local products. When physical
 `level_meters` metadata is available, `z` is written as metres above local
 ground; otherwise it remains a vertical level index.
@@ -210,8 +221,8 @@ chain in C++: the same AEQD inverse-distance neighbour plan, diagnostic
 residuals, physics operators, log-law profile, 10 m anchoring and below-DEM
 masking. It accepts the use-case `--config` sections and `--date`/`--hours`
 (`YYYYMMDDZhhmm`). DEM and land cover are passed as a NetCDF file written by
-`tools/sprtzpp_terrain_inputs.py`. MPI partitions IDW rows only, so MPI output
-equals serial output. See `docs/sprtzpp.md`.
+`tools/sprtzpp_terrain_inputs.py`. MPI and OpenMP parallelise over time
+frames or IDW rows, and the output equals serial output. See `docs/sprtzpp.md`.
 
 ## References
 

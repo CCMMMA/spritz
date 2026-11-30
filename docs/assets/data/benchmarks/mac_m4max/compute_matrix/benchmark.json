@@ -1,0 +1,127 @@
+{
+  "host": "Mac-3.homenet.telecomitalia.it",
+  "machine": "arm64",
+  "system": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+  "cpu_count": 16,
+  "python": "3.14.10",
+  "grid": {
+    "nx": 241,
+    "ny": 201,
+    "dx_m": 250.0,
+    "hours": 24,
+    "wrf_nx": 80,
+    "wrf_ny": 80
+  },
+  "results": [
+    {
+      "label": "python-serial-r1-w1",
+      "implementation": "python",
+      "mode": "serial",
+      "ranks": 1,
+      "workers": 1,
+      "seconds": 9.987841958994977,
+      "exit_code": 0,
+      "speedup": 1.0,
+      "parity": "reference"
+    },
+    {
+      "label": "python-processes-r1-w12",
+      "implementation": "python",
+      "mode": "processes",
+      "ranks": 1,
+      "workers": 12,
+      "seconds": 2.49475958396215,
+      "exit_code": 0,
+      "speedup": 4.003528846307665,
+      "parity": "ok"
+    },
+    {
+      "label": "python-threads-r1-w12",
+      "implementation": "python",
+      "mode": "threads",
+      "ranks": 1,
+      "workers": 12,
+      "seconds": 4.365260084043257,
+      "exit_code": 0,
+      "speedup": 2.288029067386951,
+      "parity": "ok"
+    },
+    {
+      "label": "python-mpi-frames-r4-w1",
+      "implementation": "python",
+      "mode": "mpi-frames",
+      "ranks": 4,
+      "workers": 1,
+      "seconds": 3.755589250009507,
+      "exit_code": 0,
+      "speedup": 2.6594606848897797,
+      "parity": "ok"
+    },
+    {
+      "label": "python-mpi-rows-r4-w1",
+      "implementation": "python",
+      "mode": "mpi-rows",
+      "ranks": 4,
+      "workers": 1,
+      "seconds": 9.78446424996946,
+      "exit_code": 0,
+      "speedup": 1.020785778743701,
+      "parity": "ok"
+    },
+    {
+      "label": "cpp-serial-r1-w1",
+      "implementation": "cpp",
+      "mode": "serial",
+      "ranks": 1,
+      "workers": 1,
+      "seconds": 4.371501834015362,
+      "exit_code": 0,
+      "speedup": 2.2847621568583056,
+      "parity": "ok"
+    },
+    {
+      "label": "cpp-openmp-r1-w12",
+      "implementation": "cpp",
+      "mode": "openmp",
+      "ranks": 1,
+      "workers": 12,
+      "seconds": 0.8149925420293584,
+      "exit_code": 0,
+      "speedup": 12.255132953885589,
+      "parity": "ok"
+    },
+    {
+      "label": "cpp-mpi-frames-r4-w1",
+      "implementation": "cpp",
+      "mode": "mpi-frames",
+      "ranks": 4,
+      "workers": 1,
+      "seconds": 1.4077784579712898,
+      "exit_code": 0,
+      "speedup": 7.094754080402805,
+      "parity": "ok"
+    },
+    {
+      "label": "cpp-mpi-rows-r4-w1",
+      "implementation": "cpp",
+      "mode": "mpi-rows",
+      "ranks": 4,
+      "workers": 1,
+      "seconds": 4.246936457930133,
+      "exit_code": 0,
+      "speedup": 2.3517756994798176,
+      "parity": "ok"
+    },
+    {
+      "label": "cpp-hybrid-r4-w3",
+      "implementation": "cpp",
+      "mode": "hybrid",
+      "ranks": 4,
+      "workers": 3,
+      "seconds": 0.8153260420076549,
+      "exit_code": 0,
+      "speedup": 12.250120129121552,
+      "parity": "ok"
+    }
+  ]
+}

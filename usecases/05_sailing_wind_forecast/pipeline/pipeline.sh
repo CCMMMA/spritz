@@ -8,6 +8,7 @@ SCRIPTS_DIR="${REPO_ROOT}/scripts"
 DATA_ROOT="${SPRTZ_DATA_ROOT:-${REPO_ROOT}/data}"
 USECASE_NAME="$(basename "${USECASE_DIR}")"
 OUT_DIR="${SPRTZ_OUTPUT_DIR:-${DATA_ROOT}/${USECASE_NAME}}"
+PYTHON="${PYTHON:-python3}"
 FIGURE_DIR="${OUT_DIR}/figures"
 MPLCONFIGDIR="${MPLCONFIGDIR:-${OUT_DIR}/.matplotlib}"
 XDG_CACHE_HOME="${XDG_CACHE_HOME:-${OUT_DIR}/.cache}"
@@ -32,7 +33,7 @@ FORECAST_JSON="${OUT_DIR}/sailing_wind.json"
 INITIALIZATION_TIME="${INITIALIZATION_TIME:-20260601Z0000}"
 
 log_step "1. Runtime environment diagnostic"
-python3 "${SCRIPTS_DIR}/sprtz_doctor.py"
+"${PYTHON}" "${SCRIPTS_DIR}/sprtz_doctor.py"
 
 log_step "2. Sailing wind configuration synthesis"
 cat > "${CONFIG_PATH}" <<JSON
@@ -40,21 +41,21 @@ cat > "${CONFIG_PATH}" <<JSON
 JSON
 
 log_step "3. Public configuration validation"
-python3 "${SCRIPTS_DIR}/sprtz.py" validate "${CONFIG_PATH}"
+"${PYTHON}" "${SCRIPTS_DIR}/sprtz.py" validate "${CONFIG_PATH}"
 
 log_step "4. Ten-minute high-resolution sailing wind generation"
-python3 "${USECASE_DIR}/demo/step_01_build_forecast.py" \
+"${PYTHON}" "${USECASE_DIR}/demo/step_01_build_forecast.py" \
   --initialization-time "${INITIALIZATION_TIME}" \
   --time-resolution-s 600 \
   --output "${FORECAST_JSON}"
 
 log_step "5. Publication-ready 2-D wind map"
-MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" "${METEO_PATH}" --output "${FIGURE_DIR}/sailing_wind_map.png" --variable wind_speed --title "Sailing Wind Speed" --dpi 600 --vector-density 18
+MPLBACKEND=Agg "${PYTHON}" "${REPO_ROOT}/tools/plotter.py" "${METEO_PATH}" --output "${FIGURE_DIR}/sailing_wind_map.png" --variable wind_speed --title "Sailing Wind Speed" --dpi 600 --vector-density 18
 
 log_step "6. Publication-ready vertical wind profile"
-MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" profile "${METEO_PATH}" --output "${FIGURE_DIR}/sailing_wind_profile.png" --variable wind_speed --x 0 --y 0 --time-axis seconds --title "Sailing Wind Profile" --dpi 600
+MPLBACKEND=Agg "${PYTHON}" "${REPO_ROOT}/tools/plotter.py" profile "${METEO_PATH}" --output "${FIGURE_DIR}/sailing_wind_profile.png" --variable wind_speed --x 0 --y 0 --time-axis seconds --title "Sailing Wind Profile" --dpi 600
 
 log_step "7. Publication-ready 3-D wind surface"
-MPLBACKEND=Agg python3 "${REPO_ROOT}/tools/plotter.py" render3d "${METEO_PATH}" --output "${FIGURE_DIR}/sailing_wind_3d.png" --variable wind_speed --title "Sailing Wind Field" --dpi 600 --mode surface --view northeast --vertical-exaggeration 3
+MPLBACKEND=Agg "${PYTHON}" "${REPO_ROOT}/tools/plotter.py" render3d "${METEO_PATH}" --output "${FIGURE_DIR}/sailing_wind_3d.png" --variable wind_speed --title "Sailing Wind Field" --dpi 600 --mode surface --view northeast --vertical-exaggeration 3
 
 log_step "Pipeline complete: ${OUT_DIR}"

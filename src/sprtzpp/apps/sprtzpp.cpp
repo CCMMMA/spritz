@@ -101,6 +101,7 @@ const char* USAGE =
     "      [--downscaling-mode deterministic|ai|diffusion] [--station-measurements S.csv]\n"
     "      [--advanced-physics] [--bulk-richardson-number R] [--mass-consistency-iterations N]\n"
     "      [--mass-consistency-relaxation W] [--temporal-resolution-s S] [--json]\n"
+    "      [--decomposition auto|frames|rows] [--checkpoint-interval N] [--netcdf-deflate-level 0-9]\n"
     "  spritz --config C --meteo M --output O [--format F] [--backend gaussian|particles] [--seed N]\n"
     "  particles --config C --meteo M --output O [--format F] [--seed N]\n"
     "  spritzfire --config C --output-dir DIR [--interchange netcdf|json] [--parallel P] [--gpu-backend G]\n"
@@ -334,6 +335,9 @@ int cmd_spritzmet_wrf(const Args& a) {
   o.temporal_resolution_s = pick_num("temporal-resolution-s", "temporal_resolution_s");
   o.json = pick_bool("json", "json");
   o.gpu_backend = a.get_or("gpu-backend", "numpy");
+  if (auto v = pick("decomposition", "decomposition")) o.decomposition = v->as_string();
+  o.checkpoint_interval = static_cast<long>(pick_num("checkpoint-interval", "checkpoint_interval").value_or(6));
+  o.netcdf_deflate_level = static_cast<int>(pick_num("netcdf-deflate-level", "netcdf_deflate_level").value_or(4));
   return spritzmet::run_wind_workflow(o);
 }
 
@@ -442,6 +446,8 @@ int main(int argc, char** argv) {
   } catch (const std::exception& e) {
     SPRTZ_LOG_ERROR("%s", e.what());
     code = 2;
+    // Peers of a multi-rank job may be blocked in a collective: abort them.
+    Parallel::abort(code);
   }
   Parallel::finalize();
   return code;

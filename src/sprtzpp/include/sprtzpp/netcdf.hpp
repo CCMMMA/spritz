@@ -26,6 +26,10 @@ class NcFile {
 
   static NcFile create(const std::string& path);
   static NcFile open(const std::string& path);
+  // Open an existing file for appending (NC_WRITE).
+  static NcFile open_write(const std::string& path);
+  // Length argument of def_dim for an unlimited (record) dimension.
+  static constexpr std::size_t kUnlimited = 0;
   NcFile(NcFile&& other) noexcept;
   NcFile& operator=(NcFile&& other) noexcept;
   void close();
@@ -34,7 +38,8 @@ class NcFile {
 
   // ------------------------------------------------------------- writing
   int def_dim(const std::string& name, std::size_t len);
-  int def_var(const std::string& name, int nc_type, const std::vector<std::string>& dims, bool zlib = false);
+  int def_var(const std::string& name, int nc_type, const std::vector<std::string>& dims, bool zlib = false, int deflate_level = 4);
+  void def_chunking(int varid, const std::vector<std::size_t>& chunks);
   int var_id(const std::string& name) const;  // -1 when missing
   void att_text(int varid, const std::string& name, const std::string& value);
   void att_double(int varid, const std::string& name, double value);
@@ -46,10 +51,12 @@ class NcFile {
   void put_strings(int varid, const std::vector<std::string>& values);
   // Write a contiguous hyperslab starting at ``start`` with ``count``.
   void put_double_slab(int varid, const std::vector<std::size_t>& start, const std::vector<std::size_t>& count, const double* data);
+  void put_strings_slab(int varid, std::size_t start, const std::vector<std::string>& values);  // 1-D NC_STRING
 
   // ------------------------------------------------------------- reading
   bool has_var(const std::string& name) const { return var_id(name) >= 0; }
   bool has_dim(const std::string& name) const;
+  bool dim_unlimited(const std::string& name) const;
   std::size_t dim_len(const std::string& name) const;
   std::vector<std::string> var_names() const;
   std::vector<std::string> dim_names() const;

@@ -4,19 +4,23 @@
 // ``usecases/common/wind_downscaling_cli.py``:
 //   bbox -> symmetric local grid, per-frame WRF extraction, optional linear
 //   vertical remapping to configured ASL heights, SpritzMet downscaling,
-//   optional linear temporal downscaling, and an atomic rewrite of the
-//   accumulated product after every frame (rank 0 only).
+//   optional linear temporal downscaling, frame or row decomposition over
+//   MPI ranks / OpenMP threads, and an atomic rewrite of the accumulated
+//   product every --checkpoint-interval frames and at the end (rank 0 only).
 // Terrain rasters are supplied pre-resampled on the exact target grid by
 // ``tools/sprtzpp_terrain_inputs.py`` (GeoTIFF/COG reading stays in Python).
 #include <algorithm>
-#include <numeric>
+#include <cctype>
 #include <cmath>
+#include <exception>
+#include <numeric>
 
 #include "sprtzpp/datetime.hpp"
 #include "sprtzpp/geodesy.hpp"
 #include "sprtzpp/log.hpp"
 #include "sprtzpp/netcdf.hpp"
 #include "sprtzpp/numerics.hpp"
+#include "sprtzpp/parallel.hpp"
 #include "sprtzpp/spritzmet.hpp"
 
 namespace sprtzpp::spritzmet {
@@ -147,6 +151,99 @@ void with_vertical_levels(spritzwrf::WRFField& wrf, const std::optional<std::vec
 void concat(Field& a, const Field& b) {
   a.data.insert(a.data.end(), b.data.begin(), b.data.end());
   a.shape[0] += b.shape[0];
+}
+
+std::string resolve_frame_decomposition(const std::string& requested, std::size_t n_frames, std::size_t ranks) {
+  std::string mode = requested;
+  std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  // Other decomposition names accepted by the shared CLI map to auto.
+  if (mode != "frames" && mode != "rows") mode = "auto";
+  if (mode == "auto") return n_frames >= ranks ? "frames" : "rows";
+  return mode;
+}
+
+// Frame transfer for the MPI frame decomposition: a JSON header (metadata,
+// strings and field shapes) plus one contiguous double payload.
+void pack_field(Json& fields, std::vector<double>& payload, const std::string& name, const Field& f) {
+  Json entry = Json::object();
+  entry.set("name", name);
+  Json shape = Json::array();
+  for (std::size_t n : f.shape) shape.push_back(Json(static_cast<long long>(n)));
+  entry.set("shape", shape);
+  fields.push_back(entry);
+  payload.insert(payload.end(), f.data.begin(), f.data.end());
+}
+
+std::string pack_frame(const LocalMeteorology& m, std::vector<double>& payload) {
+  Json h = Json::object();
+  h.set("nx", static_cast<long long>(m.nx));
+  h.set("ny", static_cast<long long>(m.ny));
+  h.set("center_lat", m.center_lat);
+  h.set("center_lon", m.center_lon);
+  h.set("dx_m", m.dx_m);
+  h.set("dy_m", m.dy_m);
+  h.set("source", m.source);
+  if (m.valid_datetime_utc) h.set("valid_datetime_utc", *m.valid_datetime_utc);
+  if (m.valid_datetimes_utc) h.set("valid_datetimes_utc", Json(*m.valid_datetimes_utc));
+  h.set("metadata", m.metadata);
+  Json fields = Json::array();
+  const std::size_t plane = m.x.size();
+  for (const auto* pair : {&m.x, &m.y, &m.latitude, &m.longitude}) payload.insert(payload.end(), pair->begin(), pair->end());
+  h.set("plane", static_cast<long long>(plane));
+  pack_field(fields, payload, "u", m.u);
+  pack_field(fields, payload, "v", m.v);
+  pack_field(fields, payload, "precipitation_rate", m.precipitation_rate);
+  if (m.u10m) pack_field(fields, payload, "u10m", *m.u10m);
+  if (m.v10m) pack_field(fields, payload, "v10m", *m.v10m);
+  if (m.temperature_2m_c) pack_field(fields, payload, "temperature_2m_c", *m.temperature_2m_c);
+  if (m.relative_humidity_2m) pack_field(fields, payload, "relative_humidity_2m", *m.relative_humidity_2m);
+  h.set("fields", fields);
+  return h.dump(-1, false);
+}
+
+LocalMeteorology unpack_frame(const std::string& header, const std::vector<double>& payload) {
+  Json h = Json::parse(header);
+  LocalMeteorology m;
+  m.nx = static_cast<std::size_t>(h.at("nx").as_int());
+  m.ny = static_cast<std::size_t>(h.at("ny").as_int());
+  m.center_lat = h.at("center_lat").as_double();
+  m.center_lon = h.at("center_lon").as_double();
+  m.dx_m = h.at("dx_m").as_double();
+  m.dy_m = h.at("dy_m").as_double();
+  m.source = h.at("source").as_string();
+  if (const Json* v = h.find("valid_datetime_utc")) m.valid_datetime_utc = v->as_string();
+  if (const Json* v = h.find("valid_datetimes_utc")) {
+    std::vector<std::string> values;
+    for (const auto& item : v->as_array()) values.push_back(item.as_string());
+    m.valid_datetimes_utc = values;
+  }
+  m.metadata = h.at("metadata");
+  const std::size_t plane = static_cast<std::size_t>(h.at("plane").as_int());
+  std::size_t off = 0;
+  for (auto* vec : {&m.x, &m.y, &m.latitude, &m.longitude}) {
+    vec->assign(payload.begin() + static_cast<long>(off), payload.begin() + static_cast<long>(off + plane));
+    off += plane;
+  }
+  for (const auto& entry : h.at("fields").as_array()) {
+    Field f;
+    std::size_t n = 1;
+    for (const auto& d : entry.at("shape").as_array()) {
+      f.shape.push_back(static_cast<std::size_t>(d.as_int()));
+      n *= f.shape.back();
+    }
+    if (off + n > payload.size()) throw DataFormatError("truncated MPI frame payload");
+    f.data.assign(payload.begin() + static_cast<long>(off), payload.begin() + static_cast<long>(off + n));
+    off += n;
+    const std::string name = entry.at("name").as_string();
+    if (name == "u") m.u = std::move(f);
+    else if (name == "v") m.v = std::move(f);
+    else if (name == "precipitation_rate") m.precipitation_rate = std::move(f);
+    else if (name == "u10m") m.u10m = std::move(f);
+    else if (name == "v10m") m.v10m = std::move(f);
+    else if (name == "temperature_2m_c") m.temperature_2m_c = std::move(f);
+    else if (name == "relative_humidity_2m") m.relative_humidity_2m = std::move(f);
+  }
+  return m;
 }
 
 LocalMeteorology combine(const std::vector<LocalMeteorology>& items) {
@@ -325,9 +422,27 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
     o.physics = p;
   }
   SPRTZ_LOG_INFO("step 3/4 SpritzMet: downscale_wrf_to_local_grid frames=%zu grid=%ldx%ld", frames.size(), nx, ny);
-  std::vector<LocalMeteorology> items;
-  std::optional<LocalMeteorology> previous;
-  for (std::size_t fi = 0; fi < frames.size(); ++fi) {
+  // Time-frame scheduling (usecases/common/wind_downscaling_cli.py):
+  //   frames: whole frames go to MPI ranks and, when there are enough frames,
+  //           to OpenMP threads; every frame runs the serial kernel, so the
+  //           product is bit-identical to a serial run;
+  //   rows:   every frame is split by target rows across ranks (IDW only).
+  const std::size_t n_frames = frames.size();
+  const std::size_t ranks = static_cast<std::size_t>(par.size());
+  std::string decomposition = resolve_frame_decomposition(a.decomposition, n_frames, ranks);
+  const int omp = Parallel::omp_threads();
+  std::size_t workers = 1;
+  // OpenMP over frames, capped at the frames each rank owns (ceil) as in
+  // Python: with fewer frames than threads the remaining threads would
+  // otherwise fall back to fine-grained kernel loops, which scale poorly.
+  if (decomposition == "frames" && omp > 1 && a.gpu_backend == "numpy")
+    workers = std::min(static_cast<std::size_t>(omp), (n_frames + ranks - 1) / ranks);
+  workers = std::max<std::size_t>(workers, 1);
+  const std::size_t batch_size = decomposition == "frames" ? ranks * workers : 1;
+  const long checkpoint_interval = std::max(0L, a.checkpoint_interval);
+  SPRTZ_LOG_INFO("time-frame scheduling: decomposition=%s mpi_ranks=%zu workers_per_rank=%zu frames=%zu checkpoint_interval=%ld",
+                 decomposition.c_str(), ranks, workers, n_frames, checkpoint_interval);
+  auto load_frame = [&](std::size_t fi) {
     SPRTZ_LOG_INFO("step 2/4 SpritzWRF: loading %s time_index=%ld", frames[fi].first.c_str(), frames[fi].second);
     spritzwrf::WRFField wrf = spritzwrf::load_near_surface_wind(frames[fi].first, frames[fi].second, a.level_index);
     with_vertical_levels(wrf, a.field_z_levels);
@@ -338,18 +453,99 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
             "NetCDF output requires WRF valid-time metadata from SpritzWRF. Provide a WRF file with Times, CF time units, or explicit "
             "global time attributes; Sprtz does not infer scientific datetimes from filenames.");
     }
-    LocalMeteorology frame = downscale_wrf_to_local_grid(wrf, o);
-    if (!par.is_root()) continue;
-    if (previous && a.temporal_resolution_s) {
-      auto extra = interpolate_frames(*previous, frame, *a.temporal_resolution_s);
-      for (auto& e : extra) items.push_back(std::move(e));
+    return wrf;
+  };
+  std::vector<LocalMeteorology> items;
+  std::optional<LocalMeteorology> previous;
+  long since_checkpoint = 0;
+  std::size_t written = 0;
+  for (std::size_t batch_start = 0; batch_start < n_frames; batch_start += batch_size) {
+    const std::size_t batch_stop = std::min(n_frames, batch_start + batch_size);
+    std::vector<LocalMeteorology> batch_frames;
+    if (decomposition == "frames") {
+      // This rank owns the contiguous slots [rank*workers, (rank+1)*workers).
+      std::vector<std::size_t> own;
+      for (std::size_t fi = batch_start; fi < batch_stop; ++fi)
+        if ((fi - batch_start) / workers == static_cast<std::size_t>(par.rank())) own.push_back(fi);
+      // NetCDF-C is not thread-safe: read serially, downscale in parallel.
+      std::vector<spritzwrf::WRFField> inputs;
+      for (std::size_t fi : own) inputs.push_back(load_frame(fi));
+      std::vector<LocalMeteorology> computed(own.size());
+      const bool was_enabled = par.set_enabled(false);
+      std::exception_ptr failure;
+      const long long n_own = static_cast<long long>(own.size());
+#pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(workers)) if (workers > 1)
+      for (long long j = 0; j < n_own; ++j) {
+        try {
+          computed[static_cast<std::size_t>(j)] = downscale_wrf_to_local_grid(inputs[static_cast<std::size_t>(j)], o);
+        } catch (...) {
+#pragma omp critical(sprtzpp_frame_failure)
+          if (!failure) failure = std::current_exception();
+        }
+      }
+      par.set_enabled(was_enabled);
+      if (failure) std::rethrow_exception(failure);
+      if (par.enabled()) {
+        // Rank 0 receives every other rank's frames in slot order.
+        const int tag = 7100;
+        if (par.is_root()) {
+          for (auto& f : computed) batch_frames.push_back(std::move(f));
+          for (std::size_t fi = batch_start + workers; fi < batch_stop; ++fi) {
+            int source = static_cast<int>((fi - batch_start) / workers);
+            std::string header;
+            std::vector<double> payload;
+            par.recv(header, source, tag);
+            par.recv(payload, source, tag);
+            batch_frames.push_back(unpack_frame(header, payload));
+          }
+        } else {
+          for (const auto& f : computed) {
+            std::vector<double> payload;
+            std::string header = pack_frame(f, payload);
+            par.send(header, 0, tag);
+            par.send(payload, 0, tag);
+          }
+        }
+        for (auto& f : batch_frames) f.metadata.set("parallel", "mpi-frames");
+      } else {
+        batch_frames = std::move(computed);
+      }
     } else {
-      items.push_back(frame);
+      spritzwrf::WRFField wrf = load_frame(batch_start);
+      LocalMeteorology frame = downscale_wrf_to_local_grid(wrf, o);
+      if (par.is_root()) batch_frames.push_back(std::move(frame));
     }
-    previous = frame;
-    LocalMeteorology partial = items.size() > 1 ? combine(items) : frame;
-    write_local_meteorology(a.output, partial, !a.json);
-    SPRTZ_LOG_INFO("step 4/4 output: persisted completed time frame %zu/%zu to %s", fi + 1, frames.size(), a.output.c_str());
+    if (!par.is_root()) continue;
+    for (auto& frame : batch_frames) {
+      if (previous && a.temporal_resolution_s) {
+        auto extra = interpolate_frames(*previous, frame, *a.temporal_resolution_s);
+        for (auto& e : extra) items.push_back(std::move(e));
+      } else {
+        items.push_back(frame);
+      }
+      previous = std::move(frame);
+    }
+    since_checkpoint += static_cast<long>(batch_frames.size());
+    // Intermediate checkpoints keep a CF-valid partial product on disk.
+    const bool last = batch_stop >= n_frames;
+    if (last || (checkpoint_interval > 0 && since_checkpoint >= checkpoint_interval)) {
+      // First write creates the product atomically; later checkpoints append
+      // only the new frames (O(frames) total I/O) and fall back to a rewrite.
+      bool appended = false;
+      if (!a.json && written > 0) {
+        std::vector<LocalMeteorology> tail(items.begin() + static_cast<long>(written), items.end());
+        std::string source;
+        for (std::size_t i = 0; i < items.size(); ++i) source += (i ? ";" : "") + items[i].source;
+        appended = append_local_meteorology(a.output, tail.size() > 1 ? combine(tail) : tail.front(), written, source);
+      }
+      if (!appended) {
+        LocalMeteorology partial = items.size() > 1 ? combine(items) : items.front();
+        write_local_meteorology(a.output, partial, !a.json, a.netcdf_deflate_level);
+      }
+      written = items.size();
+      since_checkpoint = 0;
+      SPRTZ_LOG_INFO("step 4/4 output: persisted completed time frame %zu/%zu to %s", batch_stop, n_frames, a.output.c_str());
+    }
   }
   par.barrier();
   return 0;

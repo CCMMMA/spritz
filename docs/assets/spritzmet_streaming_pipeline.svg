@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" font-family="Helvetica, Arial, sans-serif" font-size="13">
+  <title>Streaming frame pipeline and output costs</title>
+  <desc>Per batch: serial WRF read (NetCDF-C/HDF5 is not thread-safe), parallel downscaling, gather on rank 0, optional checkpoint and final compressed write. The dispersion writer overlaps compression of frame t with computation of frame t+1.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#4a5568"/></marker>
+    <style>
+      .t { font-size: 17px; font-weight: bold; fill: #1a202c; }
+      .s { font-size: 12px; fill: #4a5568; }
+      .l { font-size: 12px; fill: #1a202c; }
+      .e { stroke: #4a5568; stroke-width: 1.3; fill: none; marker-end: url(#a); }
+    </style>
+  </defs>
+  <rect width="960" height="430" fill="#ffffff"/>
+  <text x="24" y="34" class="t">SpritzWRF → SpritzMet batch pipeline (both implementations)</text>
+
+  <rect x="24" y="62" width="160" height="74" rx="6" fill="#edf2f7" stroke="#4a5568"/>
+  <text x="104" y="88" text-anchor="middle" class="l">read WRF hours</text>
+  <text x="104" y="106" text-anchor="middle" class="s">serial (HDF5 not</text>
+  <text x="104" y="122" text-anchor="middle" class="s">thread-safe)</text>
+  <path d="M186 99 H222" class="e"/>
+  <rect x="224" y="62" width="200" height="74" rx="6" fill="#e8f0fb" stroke="#3b6fb6"/>
+  <text x="324" y="88" text-anchor="middle" class="l">downscale frames</text>
+  <text x="324" y="106" text-anchor="middle" class="s">workers × ranks in parallel</text>
+  <text x="324" y="122" text-anchor="middle" class="s">cached IDW plan, serial kernel</text>
+  <path d="M426 99 H462" class="e"/>
+  <rect x="464" y="62" width="150" height="74" rx="6" fill="#e8f0fb" stroke="#3b6fb6"/>
+  <text x="539" y="88" text-anchor="middle" class="l">rank 0 gathers</text>
+  <text x="539" y="106" text-anchor="middle" class="s">time order restored,</text>
+  <text x="539" y="122" text-anchor="middle" class="s">temporal interpolation</text>
+  <path d="M616 99 H652" class="e"/>
+  <rect x="654" y="62" width="282" height="74" rx="6" fill="#fdf0e3" stroke="#d9822b"/>
+  <text x="795" y="88" text-anchor="middle" class="l">write NetCDF-CF (rank 0)</text>
+  <text x="795" y="106" text-anchor="middle" class="s">first write atomic, then append every --checkpoint-</text>
+  <text x="795" y="122" text-anchor="middle" class="s">interval frames to unlimited time; zlib level 0-9</text>
+
+  <text x="24" y="180" class="t">Where the wall-clock goes (Apple M4 Max, 12 h, 241 × 201 × 6, sprtzpp OpenMP 12)</text>
+  <!-- stacked bar: compute vs compression -->
+  <rect x="24" y="198" width="54" height="30" fill="#3b6fb6"/>
+  <rect x="78" y="198" width="270" height="30" fill="#d9822b"/>
+  <text x="24" y="246" class="s">deflate 4: 2.05 s total, compute + read ≈ 0.33 s, zlib compression ≈ 1.7 s (serial in HDF5)</text>
+  <rect x="24" y="262" width="54" height="30" fill="#3b6fb6"/>
+  <text x="90" y="282" class="s">deflate 0: 0.33 s (6.3× faster), file 144 MB instead of 113 MB</text>
+  <rect x="640" y="198" width="14" height="14" fill="#3b6fb6"/><text x="660" y="210" class="s">read + downscale + gather</text>
+  <rect x="640" y="220" width="14" height="14" fill="#d9822b"/><text x="660" y="232" class="s">NetCDF zlib compression</text>
+
+  <text x="24" y="336" class="t">Dispersion output: asynchronous dense-field writer</text>
+  <g font-size="12">
+    <rect x="24" y="352" width="120" height="26" fill="#e8f0fb" stroke="#3b6fb6"/><text x="84" y="370" text-anchor="middle" class="l">compute t</text>
+    <rect x="148" y="352" width="120" height="26" fill="#e8f0fb" stroke="#3b6fb6"/><text x="208" y="370" text-anchor="middle" class="l">compute t+1</text>
+    <rect x="272" y="352" width="120" height="26" fill="#e8f0fb" stroke="#3b6fb6"/><text x="332" y="370" text-anchor="middle" class="l">compute t+2</text>
+    <rect x="148" y="386" width="120" height="26" fill="#fdf0e3" stroke="#d9822b"/><text x="208" y="404" text-anchor="middle" class="l">write t</text>
+    <rect x="272" y="386" width="120" height="26" fill="#fdf0e3" stroke="#d9822b"/><text x="332" y="404" text-anchor="middle" class="l">write t+1</text>
+    <rect x="148" y="352" width="4" height="60" fill="#1a202c" opacity="0.8">
+      <animate attributeName="x" values="24;396" dur="4s" repeatCount="indefinite"/>
+    </rect>
+    <text x="420" y="370" class="s">one outstanding frame: Python ThreadPoolExecutor(1) / C++ std::async</text>
+    <text x="420" y="390" class="s">chunks (1, 1, ny, nx) so each write compresses exactly one map;</text>
+    <text x="420" y="406" class="s">dense fields use zlib level 2</text>
+  </g>
+</svg>

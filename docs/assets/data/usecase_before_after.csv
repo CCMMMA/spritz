@@ -1,0 +1,8 @@
+use_case,implementation,mode,before_s,after_s,notes
+UC01 24 h,Python,serial,258.66,12.6,IDW tiled search + plan cache + frame pipeline (checkpoint O(N))
+UC01 12 h,C++,serial,7.1,3.6,IDW plan cache + map chunking + frame pipeline
+UC02 Gaussian,Python,serial,35.3,2.26,dense-field map chunks + async writer + vectorised PROJ
+UC02 Gaussian,C++,serial,21.7,2.1,dense-field map chunks + async writer
+UC02 particles,Python,serial,35.8,4.86,dense-field map chunks + async writer
+UC02 particles,C++,serial,17.9,2.2,dense-field map chunks + async writer
+UC05 sailing,Python,serial,218,18,NetCDF from arrays; JSON manifest instead of 4 GB arrays

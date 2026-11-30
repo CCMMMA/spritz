@@ -1,14 +1,13 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 from sprtz.doctor import run_diagnostics
-from scripts.check_release import iter_release_paths
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -41,23 +40,45 @@ def test_doctor_cli_json() -> None:
     assert '"component": "sprtz.doctor"' in completed.stdout
 
 
-def test_release_check_script_passes_clean_tree() -> None:
-    for directory in (".pytest_cache", ".mypy_cache", ".ruff_cache", "build", "dist"):
-        shutil.rmtree(ROOT / directory, ignore_errors=True)
-    for cache_dir in [
-        path for path in iter_release_paths(ROOT) if path.is_dir() and path.name == "__pycache__"
-    ]:
-        shutil.rmtree(cache_dir, ignore_errors=True)
-    for bytecode_file in [
-        path for path in iter_release_paths(ROOT) if path.suffix in {".pyc", ".pyo"}
-    ]:
-        bytecode_file.unlink(missing_ok=True)
+def _release_tree(tmp_path: Path) -> Path:
+    # Build a throw-away tree holding only the required release files, so the
+    # test never deletes build/, dist/ or caches from the developer checkout.
+    spec = importlib.util.spec_from_file_location("check_release", ROOT / "scripts" / "check_release.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    tree = tmp_path / "release"
+    for item in module.REQUIRED:
+        target = tree / item
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("placeholder\n", encoding="utf-8")
+    return tree
 
+
+def test_release_check_script_passes_clean_tree(tmp_path: Path) -> None:
+    tree = _release_tree(tmp_path)
     completed = subprocess.run(
-        [sys.executable, "scripts/check_release.py"],
+        [sys.executable, "scripts/check_release.py", "--root", str(tree)],
+        cwd=ROOT,
         check=True,
         text=True,
         capture_output=True,
     )
     assert "release check passed" in completed.stdout
     assert re.match(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4} \+\d+ms release check passed", completed.stdout)
+
+
+def test_release_check_rejects_build_artifacts(tmp_path: Path) -> None:
+    tree = _release_tree(tmp_path)
+    (tree / "build" / "sprtzpp").mkdir(parents=True)
+    (tree / "src" / "sprtz" / "__pycache__").mkdir(parents=True)
+    completed = subprocess.run(
+        [sys.executable, "scripts/check_release.py", "--root", str(tree)],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+    )
+    assert completed.returncode == 1
+    assert "generated artifact/cache: build" in completed.stderr
+    assert "__pycache__" in completed.stderr
+    assert (ROOT / "src").is_dir()

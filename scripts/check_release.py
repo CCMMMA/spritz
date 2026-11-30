@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 from collections.abc import Iterator
 import logging
 import subprocess
@@ -70,11 +71,11 @@ def iter_release_paths(root: Path) -> Iterator[Path]:
             yield path
 
 
-def _is_tracked(path: Path) -> bool:
+def _is_tracked(path: Path, root: Path = ROOT) -> bool:
     """Return whether *path* can be included in a Git-based release archive."""
-    relative = path.relative_to(ROOT)
+    relative = path.relative_to(root)
     completed = subprocess.run(
-        ["git", "-C", str(ROOT), "ls-files", "--error-unmatch", "--", str(relative)],
+        ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", str(relative)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
@@ -82,13 +83,16 @@ def _is_tracked(path: Path) -> bool:
     return completed.returncode == 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Check that a source tree is clean enough to package.")
+    parser.add_argument("--root", type=Path, default=ROOT, help="tree to check (default: this repository)")
+    root = parser.parse_args(argv).root.resolve()
     errors: list[str] = []
     for item in REQUIRED:
-        if not (ROOT / item).exists():
+        if not (root / item).exists():
             errors.append(f"missing required release file: {item}")
-    for path in iter_release_paths(ROOT):
-        rel = path.relative_to(ROOT)
+    for path in iter_release_paths(root):
+        rel = path.relative_to(root)
         if "__pycache__" in rel.parts:
             errors.append(f"release tree contains __pycache__: {rel}")
         if path.suffix in {".pyc", ".pyo"}:
@@ -96,7 +100,7 @@ def main() -> int:
 
         if rel.parts and rel.parts[0] in {"build", "dist", ".pytest_cache", ".mypy_cache", ".ruff_cache"}:
             errors.append(f"release tree contains generated artifact/cache: {rel}")
-        if path.suffix == ".nc" and _is_tracked(path):
+        if path.suffix == ".nc" and _is_tracked(path, root):
             errors.append(f"release tree contains NetCDF data product: {rel}")
         if rel.parts[:2] == ("src", "sprtz") and len(rel.parts) > 2 and rel.parts[2] == "usecases":
             errors.append(f"use cases must not be packaged as suite modules: {rel}")
