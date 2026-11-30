@@ -11,7 +11,9 @@ def test_dense_concentration_writer_syncs_each_time_frame():
             self.values = {}
 
         def __setitem__(self, key, value):
-            self.values[key] = value
+            # slice objects are unhashable before Python 3.12: key by repr.
+            hashable = all(not isinstance(part, slice) for part in (key if isinstance(key, tuple) else (key,)))
+            self.values[key if hashable else repr(key)] = value
 
     class Dataset:
         def __init__(self):
