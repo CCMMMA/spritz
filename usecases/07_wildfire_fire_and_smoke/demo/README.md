@@ -57,33 +57,57 @@ sprtz-terrain fetch \
   --landuse data/landcover/lc100_fire_smoke_area.tif \
   --landuse-mapping copernicus-lc100 \
   --cache-dir output/terrain-cache \
-  --output output_fire_smoke/geo.nc
+  --output data/07_wildfire_fire_and_smoke/demo/fire_smoke/geo.nc
 ```
+
+## Run the demo
+
+The demo scripts default to `examples/wildfire_scenario.json` and write under `data/07_wildfire_fire_and_smoke/demo/fire_smoke/`
+(override with `--config` and `--output-dir`):
 
 ```bash
-sprtz run examples/wildfire_minimal.json --backend fire+puff --output-dir output_fire_smoke --interchange netcdf
+python usecases/07_wildfire_fire_and_smoke/demo/step_01_run_fire_spread.py
+python usecases/07_wildfire_fire_and_smoke/demo/step_02_run_smoke.py
 ```
 
-## Plot intermediate and final NetCDF maps
+Equivalent public CLI command:
 
 ```bash
-python tools/plotter.py output_fire_smoke/firefront.nc \
-  --variable fire_probability \
-  --output output_fire_smoke/firefront_map.png
-
-python tools/plotter.py output_fire_smoke/concentration.nc \
-  --variable concentration \
-  --output output_fire_smoke/concentration_map.png
+sprtz run examples/wildfire_scenario.json --backend fire+puff --output-dir data/07_wildfire_fire_and_smoke/demo/fire_smoke --interchange netcdf
 ```
 
-For three-dimensional smoke inspection, render the plume above the DEM/LC
-terrain surface:
+The C++ implementation produces the same files (bit-identical seeded fire
+products; see `docs/sprtzpp.md`):
 
 ```bash
-python tools/plotter.py render3d output_fire_smoke/concentration.nc \
-  --variable concentration_field \
-  --terrain output_fire_smoke/geo.nc \
-  --mode surface \
-  --ground-color terrain \
-  --output output_fire_smoke/concentration_3d.png
+build/sprtzpp/sprtzpp run examples/wildfire_scenario.json --output-dir data/07_wildfire_fire_and_smoke/cpp
 ```
+
+The complete scripts-only procedure, including all figures and animations, is
+`usecases/07_wildfire_fire_and_smoke/pipeline/pipeline.sh`.
+
+## Results
+
+The fire ensemble of use case 06 feeds a 5 g/s smoke source (10 m release) to the puff model. Ground-level (2 m) concentration is written every 30 min on the 161 x 161 grid; the log-scale map shows six decades below the peak.
+
+| uc06f fire probability final | uc07 smoke concentration |
+| --- | --- |
+| ![uc06f_fire_probability_final.png](../../../docs/assets/uc06plus/uc06f_fire_probability_final.png) | ![uc07_smoke_concentration.png](../../../docs/assets/uc06plus/uc07_smoke_concentration.png) |
+
+![animation](../../../docs/assets/animations/uc07_smoke_concentration.gif)
+
+## Plot the NetCDF products
+
+```bash
+python tools/plotter.py data/07_wildfire_fire_and_smoke/demo/fire_smoke/concentration.nc \
+  --variable concentration_field --time-index -1 --no-vectors \
+  --output data/07_wildfire_fire_and_smoke/demo/fire_smoke/concentration_field_map.png
+```
+
+Use `--animate --output ....gif` for a simulation-long animation (frames are
+rendered in parallel, `--jobs 0` uses every CPU). When a matching terrain/GEO
+NetCDF is available, `tools/plotter.py render3d ... --terrain data/07_wildfire_fire_and_smoke/demo/fire_smoke/geo.nc`
+renders the field over the terrain surface.
+
+See `docs/wildfire_performance.md` for timings of this use case on macOS and
+the three Linux test hosts.

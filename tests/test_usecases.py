@@ -1935,7 +1935,7 @@ def test_fire_workflow_run_entrypoints_route_backends(monkeypatch, tmp_path: Pat
         module = _load_usecase_step(folder, script)
         module.__file__ = str(tmp_path / "repo" / "usecases" / folder / "demo" / script)
         monkeypatch.setattr(module, "run_workflow", fake_run_workflow)
-        assert module.main([]) == 0
+        assert module.main(["--output-dir", str(tmp_path / folder)]) == 0
 
     assert [call["backend"] for call in calls] == [
         "firefront",
@@ -1943,7 +1943,12 @@ def test_fire_workflow_run_entrypoints_route_backends(monkeypatch, tmp_path: Pat
         "firms+fire",
         "firefront",
     ]
-    assert all(call["config"] == "wildfire_minimal.json" for call in calls)
+    assert [call["config"] for call in calls] == [
+        "wildfire_scenario.json",
+        "wildfire_scenario.json",
+        "wildfire_scenario.json",
+        "wildfire_scenario_parallel.json",
+    ]
     assert all(call["interchange"] == "netcdf" for call in calls)
 
 

@@ -193,7 +193,7 @@ def run_workflow(
 
 
 def run_firefront_serial(config, output_dir: str | Path, interchange: str = "netcdf") -> dict[str, Any]:
-    from .models.firefront import demo_firefront_from_config
+    from .models.firefront import demo_firefront_from_config, fire_grid_info, fire_time_origin
     from .models.firefront_io import write_csv, write_geojson, write_netcdf
 
     out = Path(output_dir)
@@ -204,7 +204,7 @@ def run_firefront_serial(config, output_dir: str | Path, interchange: str = "net
     result = front.run(ws, wd)
     fire_path = out / ("firefront.nc" if interchange == "netcdf" else "firefront.json")
     if interchange == "netcdf":
-        write_netcdf(fire_path, result, {"dx": config.grid.dx, "dy": config.grid.dy}, front.cfg, "simulation start")
+        write_netcdf(fire_path, result, fire_grid_info(config), front.cfg, fire_time_origin(config))
     else:
         write_json(fire_path, _jsonable(result))
     write_csv(out / "firefront.csv", result)

@@ -74,19 +74,28 @@ class RandomFrontSpotting:
         wind_speed: np.ndarray,
         wind_dir: np.ndarray,
         t_now: float,
-        rng: np.random.Generator,
+        rng: np.random.Generator | list[np.random.Generator],
     ) -> int:
+        """Launch firebrands from every burning cell above the intensity threshold.
+
+        ``rng`` is one generator shared by all realizations (NumPy stream) or
+        one generator per realization (``fire.rng_mode = "parallel"``).
+        Rows increase northward: a firebrand travelling ``dist`` metres along
+        bearing ``az`` (clockwise from north) moves ``dist cos(az)`` north and
+        ``dist sin(az)`` east.
+        """
         n_spot = 0
         for real in range(burning.shape[0]):
+            gen = rng[real] if isinstance(rng, (list, tuple)) else rng
             burn_r, burn_c = np.where(burning[real])
             for r, c in zip(burn_r, burn_c):
                 mu = self._lognormal_mu(float(intensity[r, c]), float(wind_speed[r, c]), float(self.abl[r, c]))
                 if not math.isfinite(mu):
                     continue
-                dists = rng.lognormal(mu, self.cfg.sigma_spotting, self.cfg.n_firebrands_per_cell)
-                azimuths = rng.normal(float(wind_dir[r, c]), self.cfg.sigma_angular_rad, self.cfg.n_firebrands_per_cell)
+                dists = gen.lognormal(mu, self.cfg.sigma_spotting, self.cfg.n_firebrands_per_cell)
+                azimuths = gen.normal(float(wind_dir[r, c]), self.cfg.sigma_angular_rad, self.cfg.n_firebrands_per_cell)
                 for dist, az in zip(dists, azimuths):
-                    dr = int(round(-dist * math.cos(az) / self.dx))
+                    dr = int(round(dist * math.cos(az) / self.dx))
                     dc = int(round(dist * math.sin(az) / self.dx))
                     nr, nc = int(r + dr), int(c + dc)
                     if 0 <= nr < self.ny and 0 <= nc < self.nx and not burning[real, nr, nc] and self.fuel[nr, nc] != 0:

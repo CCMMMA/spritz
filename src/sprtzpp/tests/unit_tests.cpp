@@ -111,6 +111,26 @@ static void test_fire() {
   auto ra = a.run(std::vector<float>(n * n, 4.0f), std::vector<float>(n * n, 1.5707964f), nullptr, 0.0, false);
   auto rb = b.run(std::vector<float>(n * n, 4.0f), std::vector<float>(n * n, 1.5707964f), nullptr, 0.0, false);
   CHECK(ra.fire_probability == rb.fire_probability);
+  // Row index increases northward: wind toward bearing 0 moves fire to higher rows.
+  cfg.rng_mode = "numpy";
+  cfg.realizations = 8;
+  cfg.t_max_seconds = 7200;
+  const std::size_t m = 41;
+  spritzfire::FireFront north(std::vector<float>(m * m, 0.0f), std::vector<std::int8_t>(m * m, 3), m, m, cfg, 100.0);
+  north.set_ignitions({{20, 20}}, 0.0);
+  auto rn = north.run(std::vector<float>(m * m, 12.0f), std::vector<float>(m * m, 0.0f), nullptr, 0.0, false);
+  double wsum = 0.0, psum = 0.0;
+  for (std::size_t r = 0; r < m; ++r)
+    for (std::size_t c = 0; c < m; ++c) wsum += static_cast<double>(r) * rn.fire_probability[r * m + c], psum += rn.fire_probability[r * m + c];
+  CHECK(wsum / psum > 21.0);
+  // Grids wider than 127 cells and scheduled ignitions.
+  const std::size_t big = 140;
+  cfg.t_max_seconds = 1200;
+  spritzfire::FireFront wide(std::vector<float>(big * big, 0.0f), std::vector<std::int8_t>(big * big, 3), big, big, cfg, 100.0);
+  wide.schedule_ignitions({{130, 135, 0.0}, {5, 5, 600.0}});
+  wide.run(std::vector<float>(big * big, 4.0f), std::vector<float>(big * big, 1.5707964f), nullptr, 0.0, false);
+  CHECK(wide.arrived()[130 * big + 135] == 0.0f);
+  CHECK(wide.arrived()[5 * big + 5] == 600.0f);
 }
 
 int main() {

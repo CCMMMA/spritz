@@ -57,29 +57,54 @@ sprtz-terrain fetch \
   --landuse data/landcover/lc100_firms_area.tif \
   --landuse-mapping copernicus-lc100 \
   --cache-dir output/terrain-cache \
-  --output output_firms/geo.nc
+  --output data/08_firms_satellite_ignition/demo/geo.nc
 ```
+
+## Run the demo
+
+The demo scripts default to `examples/wildfire_scenario.json` and write under `data/08_firms_satellite_ignition/demo/`
+(override with `--config` and `--output-dir`):
 
 ```bash
-FIRMS_MAP_KEY=... sprtzfire --firms --config examples/wildfire_minimal.json --output-dir output_firms --interchange netcdf
+python usecases/08_firms_satellite_ignition/demo/step_01_run_firms_ignition.py
 ```
 
-## Plot the final NetCDF map
+Equivalent public CLI command:
 
 ```bash
-python tools/plotter.py output_firms/firefront.nc \
-  --variable fire_probability \
-  --output output_firms/firefront_map.png
+FIRMS_MAP_KEY=... sprtzfire --firms --config examples/wildfire_scenario.json --output-dir data/08_firms_satellite_ignition/demo --interchange netcdf
 ```
 
-With a matching terrain/GEO NetCDF, render the ignition-driven fire surface in
-3-D over DEM and land-cover context:
+The C++ implementation produces the same files (bit-identical seeded fire
+products; see `docs/sprtzpp.md`):
 
 ```bash
-python tools/plotter.py render3d output_firms/firefront.nc \
-  --variable fire_probability \
-  --terrain output_firms/geo.nc \
-  --mode surface \
-  --ground-color terrain \
-  --output output_firms/firefront_3d.png
+build/sprtzpp/sprtzpp run examples/wildfire_scenario.json --output-dir data/08_firms_satellite_ignition/cpp
 ```
+
+The complete scripts-only procedure, including all figures and animations, is
+`usecases/08_firms_satellite_ignition/pipeline/pipeline.sh`.
+
+## Results
+
+Without a FIRMS key the demo runs offline with the configured ignitions as a surrogate for satellite detections (the key is never logged). With `--firms`, detections inside the domain replace them.
+
+| uc08 fire probability final |
+| --- |
+| ![uc08_fire_probability_final.png](../../../docs/assets/uc06plus/uc08_fire_probability_final.png) |
+
+## Plot the NetCDF products
+
+```bash
+python tools/plotter.py data/08_firms_satellite_ignition/demo/firefront.nc \
+  --variable fire_probability --time-index -1 --no-vectors \
+  --output data/08_firms_satellite_ignition/demo/fire_probability_map.png
+```
+
+Use `--animate --output ....gif` for a simulation-long animation (frames are
+rendered in parallel, `--jobs 0` uses every CPU). When a matching terrain/GEO
+NetCDF is available, `tools/plotter.py render3d ... --terrain data/08_firms_satellite_ignition/demo/geo.nc`
+renders the field over the terrain surface.
+
+See `docs/wildfire_performance.md` for timings of this use case on macOS and
+the three Linux test hosts.

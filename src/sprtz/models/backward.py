@@ -124,8 +124,10 @@ def backward_firefront(config: SuiteConfig) -> dict[str, Any]:
     if not observed:
         observed = [(config.grid.ny // 2, config.grid.nx // 2)]
     wind_dir = float(config.run.get("default_fire_wind_dir_rad", np.pi / 2.0))
+    # Unit vector of the spread bearing (clockwise from north, y northward),
+    # the same convention as the SpritzFire CA neighbour table.
     ex = np.sin(wind_dir)
-    ey = -np.cos(wind_dir)
+    ey = np.cos(wind_dir)
     spread_sigma = float(config.run.get("backward_fire_sigma_m", max(config.grid.dx, config.grid.dy) * 3.0))
     score = np.zeros(xx.shape, dtype=np.float64)
     for row, col in observed:
@@ -173,6 +175,59 @@ def write_backward_csv(path: str | Path, result: dict[str, Any]) -> None:
     Path(tmp).replace(p)
 
 
+def write_backward_netcdf(path: str | Path, result: dict[str, Any], config: SuiteConfig | None = None) -> None:
+    """Write the likelihood grid as NetCDF-CF (``x``/``y`` metres, optional lat/lon).
+
+    Step 1: copy the likelihood surface and its local axes.  Step 2: when the
+    configuration has ``metadata.center_lat/center_lon`` and pyproj is
+    installed, add 2-D latitude/longitude of the local azimuthal-equidistant
+    grid so maps can draw coastlines.  Step 3: write atomically.
+    """
+    from netCDF4 import Dataset  # optional dependency, imported lazily
+
+    key = "ignition_likelihood" if "ignition_likelihood" in result else "source_likelihood"
+    values = np.asarray(result[key], dtype=np.float64)
+    xs = np.asarray(result["x"], dtype=np.float64)
+    ys = np.asarray(result["y"], dtype=np.float64)
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    lat = lon = None
+    if config is not None:
+        from sprtz.models.firefront import _grid_transformer
+
+        inverse = _grid_transformer(config, inverse=True)
+        if inverse is not None:
+            gx, gy = np.meshgrid(xs, ys)
+            lon, lat = inverse.transform(gx, gy)
+    with Dataset(tmp, "w") as ds:
+        ds.Conventions = "CF-1.8"
+        ds.title = "Sprtz backward " + ("ignition" if key == "ignition_likelihood" else "source") + " likelihood"
+        ds.source = str(result.get("component", "spritz.backward"))
+        ds.method = str(result.get("metadata", {}).get("method", ""))
+        ds.createDimension("y", ys.size)
+        ds.createDimension("x", xs.size)
+        for name, data, axis in (("x", xs, "X"), ("y", ys, "Y")):
+            var = ds.createVariable(name, "f8", (name,))
+            var.units = "m"
+            var.axis = axis
+            var.standard_name = f"projection_{name}_coordinate"
+            var[:] = data
+        if lat is not None and lon is not None:
+            for name, data, units, std in (("lat", lat, "degrees_north", "latitude"), ("lon", lon, "degrees_east", "longitude")):
+                var = ds.createVariable(name, "f4", ("y", "x"), zlib=True)
+                var.units = units
+                var.standard_name = std
+                var[:, :] = np.asarray(data, dtype=np.float32)
+        field = ds.createVariable(key, "f8", ("y", "x"), zlib=True)
+        field.units = "1"
+        field.long_name = "normalised backward " + ("ignition" if key == "ignition_likelihood" else "source") + " likelihood"
+        if lat is not None:
+            field.coordinates = "lat lon"
+        field[:, :] = values
+    tmp.replace(p)
+
+
 def run_backward(
     config: SuiteConfig,
     meteo_path: str | Path | None,
@@ -197,6 +252,8 @@ def run_backward(
         raise ValueError("backward model must be gaussian, particles, or firefront")
     if output_format == "csv":
         write_backward_csv(output, result)
+    elif output_format == "netcdf":
+        write_backward_netcdf(output, result, config)
     else:
         write_json(output, result)
     return result

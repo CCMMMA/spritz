@@ -1,0 +1,77 @@
+{
+  "metadata": {
+    "center_lat": 40.821,
+    "center_lon": 14.426,
+    "description": "Didactic georeferenced SpritzFire scenario with the opt-in counter-based RNG and RandomFront spotting"
+  },
+  "grid": {
+    "nx": 161,
+    "ny": 161,
+    "dx": 100.0,
+    "dy": 100.0,
+    "x0": -8000.0,
+    "y0": -8000.0,
+    "projection": "LOCAL"
+  },
+  "stations": [
+    {
+      "id": "S1",
+      "x": 0.0,
+      "y": 0.0,
+      "wind_speed": 8.0,
+      "wind_dir": 225.0
+    }
+  ],
+  "sources": [
+    {
+      "id": "fire-smoke",
+      "x": 0.0,
+      "y": 0.0,
+      "emission_rate": 5.0,
+      "stack_height": 10.0,
+      "start_datetime": "2026-07-20T12:00:00Z",
+      "end_datetime": "2026-07-20T18:00:00Z"
+    }
+  ],
+  "receptors": [
+    {
+      "id": "R1",
+      "x": 3000.0,
+      "y": 3000.0,
+      "z": 1.5
+    }
+  ],
+  "run": {
+    "backend": "firefront",
+    "default_fire_wind_speed": 8.0,
+    "default_fire_wind_dir_rad": 0.7853981633974483,
+    "concentration_output": "both",
+    "field_z_levels": [
+      2.0
+    ],
+    "output_interval_s": 1800.0,
+    "stability": "C",
+    "simulation_start_datetime": "2026-07-20T12:00:00Z",
+    "simulation_end_datetime": "2026-07-20T18:00:00Z"
+  },
+  "fire": {
+    "ignitions": [
+      {
+        "lat": 40.803,
+        "lon": 14.402,
+        "time": "2026-07-20T12:00:00Z"
+      },
+      {
+        "row": 70,
+        "col": 95,
+        "time": "2026-07-20T13:30:00Z"
+      }
+    ],
+    "realizations": 32,
+    "t_max_seconds": 21600,
+    "output_interval_seconds": 900,
+    "seed": 2026,
+    "rng_mode": "parallel",
+    "spotting": true
+  }
+}

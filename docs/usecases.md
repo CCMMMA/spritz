@@ -138,6 +138,18 @@ in the JSON configuration. The scenario uses transparent placeholder emissions
 and stack parameters for workflow testing; operational interpretation requires
 plant-specific data and validation.
 
+## 06-11 - Wildfire spread, fire and smoke, FIRMS ignition, GPU spread and backward attribution
+
+Use cases 06 (wildfire fire spread) to 11 share the georeferenced wildfire
+scenario `examples/wildfire_scenario.json` (two ignitions at different places
+and UTC times, 32 realizations over 6 h) or its parallel-RNG variant, plus the
+backward configurations `examples/backward_plume.json` and
+`examples/backward_firefront.json`. `docs/wildfire_performance.md` documents
+their products with maps and animations, the defects fixed while running them,
+and Python/C++ serial, OpenMP, MPI and CUDA performance on four hosts.
+
+![UC06f fire probability](assets/uc06plus/uc06f_fire_probability_final.png)
+
 ## Documentation standard
 
 Each use case README contains purpose, workflow, inputs, commands, outputs, assumptions, and validation checks. Commands use the same coordinate examples and WRF archive pattern so the use cases remain consistent.
@@ -167,7 +179,8 @@ Every use case whose numerical stages exist in `sprtzpp` (01, 02, 03, 04, 06,
 binary. Terrain preparation, downloads, plotting and Python-only stages stay in
 Python. `tools/sprtzpp_usecase_parity.sh` runs each case with Python and C++
 (serial, OpenMP, MPI, CUDA), compares the products and records timings. The
-results are summarised in `docs/sprtzpp.md`.
+results are summarised in `docs/sprtzpp.md`; use cases 06-11 are covered in
+`docs/wildfire_performance.md`.
 
 ## References
 

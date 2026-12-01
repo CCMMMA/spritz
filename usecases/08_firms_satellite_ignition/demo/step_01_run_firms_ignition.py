@@ -1,27 +1,35 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from pathlib import Path
 
 from sprtz.workflow import run_workflow
 
-USECASES_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
+USECASES_ROOT = REPO_ROOT / "usecases"
 COMMON_DIR = USECASES_ROOT / "common"
 for path in (COMMON_DIR, USECASES_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from plotting import add_plot_argument, plot_workflow_netcdfs
+from plotting import add_plot_argument, plot_workflow_netcdfs  # noqa: E402
+
+DEFAULT_CONFIG = REPO_ROOT / "examples" / "wildfire_scenario.json"
+DEFAULT_OUTPUT = REPO_ROOT / "data" / "08_firms_satellite_ignition" / "demo"
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the FIRMS satellite ignition demo")
+    parser = argparse.ArgumentParser(description="Run SpritzFire from live FIRMS detections (needs FIRMS_MAP_KEY and network)")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG), help="Sprtz JSON configuration")
+    parser.add_argument("--output-dir", default=str(DEFAULT_OUTPUT), help="output directory (default under data/)")
     add_plot_argument(parser)
     args = parser.parse_args(argv)
-    root = Path(__file__).resolve().parents[2]
-    out = root / "output_firms"
-    workflow = run_workflow(root / "examples" / "wildfire_minimal.json", out, backend="firms+fire", interchange="netcdf")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    workflow = run_workflow(args.config, out, backend="firms+fire", interchange="netcdf")
     if args.plot:
         plot_workflow_netcdfs(workflow, out)
     return 0

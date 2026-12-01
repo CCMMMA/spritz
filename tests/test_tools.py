@@ -1836,6 +1836,7 @@ def test_add_cartopy_coastlines_uses_gshhs_feature(
     monkeypatch.setitem(sys.modules, "cartopy.feature", cfeature)
     monkeypatch.setitem(sys.modules, "cartopy.io", cartopy_io)
     monkeypatch.setitem(sys.modules, "cartopy.io.shapereader", shpreader)
+    monkeypatch.setattr(plotter, "_clipped_geometries", lambda path, extent: FakeReader(path).geometries())
 
     plotter._add_cartopy_coastlines(
         FakeAxes(),
@@ -1915,6 +1916,7 @@ def test_add_cartopy_coastlines_falls_back_to_soest_gshhs(
     monkeypatch.setitem(sys.modules, "cartopy.feature", cfeature)
     monkeypatch.setitem(sys.modules, "cartopy.io", cartopy_io)
     monkeypatch.setitem(sys.modules, "cartopy.io.shapereader", shpreader)
+    monkeypatch.setattr(plotter, "_clipped_geometries", lambda path, extent: FakeReader(path).geometries())
     monkeypatch.setattr(plotter, "_download_soest_gshhs", fake_download)
 
     plotter._add_cartopy_coastlines(

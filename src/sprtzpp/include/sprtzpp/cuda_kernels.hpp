@@ -35,6 +35,9 @@ bool idw_apply(const double* src, std::size_t n_src, const std::int64_t* nearest
 
 // One SpritzFire CA transition sweep for all realizations in "parallel" RNG
 // mode (counter-based per-cell streams); see spritzfire.cpp for semantics.
+// Only rows [row0, row1) (the burning bounding box padded by one cell) are
+// swept and transferred; device buffers persist across steps and the static
+// fuel/slope fields are uploaded once per FireFront.
 struct FireStepArgs {
   int ny, nx, realizations;
   const std::int8_t* fuel;
@@ -48,6 +51,7 @@ struct FireStepArgs {
   double t, dt, dx;
   int ros_model_wang;
   std::uint64_t seed, step;
+  int row0 = 0, row1 = -1;  // active rows; row1 < 0 means all rows
 };
 bool fire_ca_step(const FireStepArgs& args);
 

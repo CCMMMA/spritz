@@ -18,7 +18,16 @@ def _snap_arrays(result: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.nda
     return times, prob, intensity
 
 
-def write_netcdf(path: str | Path, result: dict[str, Any], grid_info: dict[str, Any], config: Any, t_start: str) -> None:
+def write_netcdf(path: str | Path, result: dict[str, Any], grid_info: dict[str, Any], config: Any, t_start: str | None) -> None:
+    """Write the SpritzFire NetCDF-CF product.
+
+    ``t_start`` is the ISO-8601 UTC run start (earliest ignition time).  When
+    it is unknown the time axis is CF seconds since the 1970 epoch with a
+    comment stating that values are seconds since the simulation start.
+    Rank 0 writes to a temporary file which is renamed atomically.
+    """
+    from sprtz.io.netcdf_cf import cf_time_units
+
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -30,7 +39,9 @@ def write_netcdf(path: str | Path, result: dict[str, Any], grid_info: dict[str, 
         return
     times, prob, intensity = _snap_arrays(result)
     ny, nx = prob.shape[-2:]
-    with Dataset(p, "w") as ds:
+    units = cf_time_units(t_start) if t_start else None
+    tmp = p.with_name(p.name + ".tmp")
+    with Dataset(tmp, "w") as ds:
         ds.createDimension("time", len(times))
         ds.createDimension("y", ny)
         ds.createDimension("x", nx)
@@ -42,10 +53,20 @@ def write_netcdf(path: str | Path, result: dict[str, Any], grid_info: dict[str, 
         ds.realizations = int(config.realizations)
         ds.ros_model = str(config.ros_model)
         ds.seed = int(config.seed)
+        rng_mode = str(getattr(config, "rng_mode", "numpy"))
+        if rng_mode != "numpy":
+            # The opt-in counter-based stream changes results; record it.
+            ds.rng_mode = rng_mode
         ds.history = f"{datetime.now(timezone.utc).isoformat()}: sprtzfire run"
         tvar = ds.createVariable("time", "f8", ("time",))
         tvar.standard_name = "time"
-        tvar.units = f"seconds since {t_start}"
+        tvar.axis = "T"
+        tvar.calendar = "proleptic_gregorian"
+        if units is not None:
+            tvar.units = units
+        else:
+            tvar.units = "seconds since 1970-01-01 00:00:00 UTC"
+            tvar.comment = "No absolute UTC datetime was available; value is seconds since simulation start."
         tvar[:] = times
         x = ds.createVariable("x", "f4", ("x",))
         y = ds.createVariable("y", "f4", ("y",))
@@ -54,8 +75,12 @@ def write_netcdf(path: str | Path, result: dict[str, Any], grid_info: dict[str, 
         x.units = y.units = "m"
         dx = float(grid_info.get("dx", 1.0))
         dy = float(grid_info.get("dy", dx))
-        x[:] = np.arange(nx, dtype=np.float32) * dx
-        y[:] = np.arange(ny, dtype=np.float32) * dy
+        x.axis = "X"
+        y.axis = "Y"
+        x0 = float(grid_info.get("x0", 0.0))
+        y0 = float(grid_info.get("y0", 0.0))
+        x[:] = (x0 + np.arange(nx, dtype=np.float64) * dx).astype(np.float32)
+        y[:] = (y0 + np.arange(ny, dtype=np.float64) * dy).astype(np.float32)
         lat_data = np.asarray(grid_info.get("lat", np.full((ny, nx), np.nan)), dtype=np.float32)
         lon_data = np.asarray(grid_info.get("lon", np.full((ny, nx), np.nan)), dtype=np.float32)
         for name, data, units, standard_name in [("lat", lat_data, "degrees_north", "latitude"), ("lon", lon_data, "degrees_east", "longitude")]:
@@ -75,6 +100,7 @@ def write_netcdf(path: str | Path, result: dict[str, Any], grid_info: dict[str, 
         iv.units = "kW m-1"
         iv.long_name = "Byram fireline intensity"
         iv[:, :, :] = intensity
+    tmp.replace(p)
 
 
 def write_csv(path: str | Path, result: dict[str, Any]) -> None:
