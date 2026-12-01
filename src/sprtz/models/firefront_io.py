@@ -9,6 +9,9 @@ import numpy as np
 
 from sprtz.io.jsonio import write_json
 
+# Largest (y, x) float32 map stored as one NetCDF-4 chunk (as SpritzMet).
+MAX_MAP_CHUNK_BYTES = 256 * 1024 * 1024
+
 
 def _snap_arrays(result: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     snaps = result.get("snapshots") or [{"t": 0.0, "fire_probability": result["fire_probability"], "intensity": result["intensity"]}]
@@ -88,7 +91,10 @@ def write_netcdf(path: str | Path, result: dict[str, Any], grid_info: dict[str, 
             var.units = units
             var.standard_name = standard_name
             var[:, :] = data
-        fp = ds.createVariable("fire_probability", "f4", ("time", "y", "x"), zlib=True)
+        # One (y, x) map per chunk (as SpritzMet map_chunks): every snapshot
+        # compresses independently, which lets sprtzpp encode them in parallel.
+        map_chunks = (1, ny, nx) if ny * nx * 4 <= MAX_MAP_CHUNK_BYTES else None
+        fp = ds.createVariable("fire_probability", "f4", ("time", "y", "x"), zlib=True, chunksizes=map_chunks)
         fp.units = "1"
         fp.long_name = "probability of fire arrival (ensemble fraction)"
         fp[:, :, :] = prob
@@ -96,7 +102,7 @@ def write_netcdf(path: str | Path, result: dict[str, Any], grid_info: dict[str, 
         arr.units = "s"
         arr.long_name = "ensemble mean fire arrival time"
         arr[:, :] = np.asarray(result["arrival_time"], dtype=np.float32)
-        iv = ds.createVariable("intensity", "f4", ("time", "y", "x"), zlib=True)
+        iv = ds.createVariable("intensity", "f4", ("time", "y", "x"), zlib=True, chunksizes=map_chunks)
         iv.units = "kW m-1"
         iv.long_name = "Byram fireline intensity"
         iv[:, :, :] = intensity

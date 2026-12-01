@@ -74,7 +74,9 @@ With the default product, all parallel modes are bounded by serial work on
 rank 0: reading WRF files (NetCDF-C/HDF5 is not thread-safe) and above all
 zlib compression in HDF5, which takes 1.7 s of the 2.05 s C++ OpenMP run on
 the M4 Max (12 h case; 0.33 s at deflate level 0). C++ OpenMP still gains
-1.4–1.8×. Python worker processes gain up to 1.2× because each worker
+1.4–1.8×. These matrix runs predate the parallel chunk compression of
+sprtzpp; see [openmp_scaling.md](openmp_scaling.md) for C++ OpenMP scaling
+with it. Python worker processes gain up to 1.2× because each worker
 rebuilds the IDW plan and frames are pickled back to the parent. MPI on a
 single node pays launcher start-up (about 1 s) and frame transfer, so it is
 slower than OpenMP or processes on one node. The E4 MPI rows of the default matrix were re-run with the shared-memory transport (`matrix_ob1` in the data directory). With the UCX default, every launch was about 21 s slower. MPI is the tool for multi-node
@@ -148,6 +150,14 @@ implementations unless noted:
    8 frames on 12 threads run at 9.9× Python serial on the M4 Max.
 9. **UC05**: 4 GB of pretty-printed JSON written twice, then parsed back to
    build the NetCDF file.
+10. **Serial HDF5 compression** (C++): NetCDF-C deflates every chunk on the
+    calling thread. sprtzpp now compresses the `(ny, nx)` map chunks of
+    SpritzMet, dense concentration and SpritzFire products with the OpenMP
+    team and stores them with HDF5 direct chunk writes, giving byte-identical
+    encoded chunks. Together with the other OpenMP changes listed in
+    [openmp_scaling.md](openmp_scaling.md), this moves the C++ speed-up at
+    8 threads on Rainbow from 1.3–2.2× to 2.7–5.3×. Python still compresses
+    serially through netCDF4.
 
 ## Tuning guide
 

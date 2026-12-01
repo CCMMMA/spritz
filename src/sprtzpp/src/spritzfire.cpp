@@ -8,20 +8,25 @@
 #include "sprtzpp/spritzfire.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
-#include <tuple>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <thread>
+#include <tuple>
 
 #include "sprtzpp/cuda_kernels.hpp"
 #include "sprtzpp/datetime.hpp"
 #include "sprtzpp/geodesy.hpp"
+#include "sprtzpp/h5direct.hpp"
 #include "sprtzpp/log.hpp"
 #include "sprtzpp/netcdf.hpp"
 #include "sprtzpp/netcdf_cf.hpp"
 #include "sprtzpp/parallel.hpp"
+#include "sprtzpp/profile.hpp"
 
 namespace sprtzpp::spritzfire {
 
@@ -203,14 +208,17 @@ void FireFront::ca_step_numpy(const float* ws, const float* wd, const float* mst
     commit_and_intensity(ros_grid, mst, t, dt);
     return;
   }
+  // Everything that does not depend on the random stream (probability,
+  // rate of spread and candidate arrival time) is evaluated in the parallel
+  // sweep; the serial pass only draws and commits.
   struct Candidate {
     std::size_t tgt;
-    int k, fj;
-    double p, fw, fs, fm;
+    double p;
+    float ros, arrival;
   };
   std::vector<std::vector<Candidate>> cands(static_cast<std::size_t>(R_));
-#pragma omp parallel for schedule(dynamic, 1)
-  for (long real = 0; real < R_; ++real) {
+  // Candidate list of one realization (reads only that realization's state).
+  auto build = [&](long real) {
     const std::size_t off = static_cast<std::size_t>(real) * plane;
     auto& out = cands[static_cast<std::size_t>(real)];
     for (long r = r0; r < r1; ++r)
@@ -231,19 +239,57 @@ void FireFront::ca_step_numpy(const float* ws, const float* wd, const float* mst
           const double fm = f_moisture(mst[tgt]);
           const double base = P_NOM[fi][fj];
           const double p = base <= 0.0 ? 0.0 : std::min(1.0, base * fw * fs * fm);
-          out.push_back({tgt, k, fj, p, fw, fs, fm});
+          const double rj = std::max(1e-5, NOMINAL_ROS[fj] * fw * fs * fm);
+          out.push_back({tgt, p, static_cast<float>(rj), static_cast<float>(t + transition_time(rj, dx_, IS_DIAGONAL[k]))});
         }
       }
-  }
-  for (long real = 0; real < R_; ++real) {
+  };
+  // Serial pass of one realization: one uniform per tested candidate, in
+  // realization-major order (the NumPy-compatible stream).
+  auto consume = [&](long real) {
     const std::size_t off = static_cast<std::size_t>(real) * plane;
     for (const Candidate& q : cands[static_cast<std::size_t>(real)]) {
       if (pending_[off + q.tgt] <= limit) continue;  // committed earlier in this step: no draw
       if (rng_.random() >= q.p) continue;
-      double rj = std::max(1e-5, NOMINAL_ROS[q.fj] * q.fw * q.fs * q.fm);
-      if (static_cast<float>(rj) > ros_grid[q.tgt]) ros_grid[q.tgt] = static_cast<float>(rj);
-      float cand = static_cast<float>(t + transition_time(rj, dx_, IS_DIAGONAL[q.k]));
-      if (cand < pending_[off + q.tgt]) pending_[off + q.tgt] = cand;
+      if (q.ros > ros_grid[q.tgt]) ros_grid[q.tgt] = q.ros;
+      if (q.arrival < pending_[off + q.tgt]) pending_[off + q.tgt] = q.arrival;
+    }
+  };
+  if (Parallel::omp_threads() <= 1 || R_ < 2) {
+    profile::ScopedPhase sweep_phase("fire.ca_candidates");
+    for (long real = 0; real < R_; ++real) build(real);
+    sweep_phase.stop();
+    profile::ScopedPhase draw_phase("fire.ca_draws");
+    for (long real = 0; real < R_; ++real) consume(real);
+  } else {
+    // Pipelined step: realizations are claimed in increasing order and
+    // built in parallel, while one thread consumes them strictly in order as
+    // soon as each list is ready.  A realization's list depends only on its
+    // own state, and the consumer only writes realizations it has reached,
+    // so lists, draws and updates equal the two-phase serial step.  The
+    // consumer builds unclaimed realizations itself while it waits, so the
+    // pipeline cannot stall on a smaller team.
+    profile::ScopedPhase pipe_phase("fire.ca_sweep_draws");
+    std::unique_ptr<std::atomic<int>[]> ready(new std::atomic<int>[static_cast<std::size_t>(R_)]);
+    for (long real = 0; real < R_; ++real) ready[static_cast<std::size_t>(real)].store(0, std::memory_order_relaxed);
+    std::atomic<long> next{0};
+    auto produce_one = [&]() {
+      const long real = next.fetch_add(1, std::memory_order_relaxed);
+      if (real >= R_) return false;
+      build(real);
+      ready[static_cast<std::size_t>(real)].store(1, std::memory_order_release);
+      return true;
+    };
+#pragma omp parallel
+    {
+#pragma omp single nowait
+      for (long real = 0; real < R_; ++real) {
+        while (!ready[static_cast<std::size_t>(real)].load(std::memory_order_acquire))
+          if (!produce_one()) std::this_thread::yield();
+        consume(real);
+      }
+      while (produce_one()) {
+      }
     }
   }
   commit_and_intensity(ros_grid, mst, t, dt);
@@ -283,6 +329,7 @@ void FireFront::ca_step_parallel(const float* ws, const float* wd, const float* 
   const std::size_t wh = static_cast<std::size_t>(r1 - r0), ww = static_cast<std::size_t>(c1 - c0), wplane = wh * ww;
   std::vector<float> ros_real(static_cast<std::size_t>(R_) * wplane, 0.0f);
   const long long total = static_cast<long long>(R_) * static_cast<long long>(wplane);
+  profile::ScopedPhase sweep_phase("fire.ca_sweep");
   // Pre-step burning state is read-only during the sweep; every target cell
   // is owned by one iteration, so the result is thread-count independent.
 #pragma omp parallel for schedule(static)
@@ -312,15 +359,22 @@ void FireFront::ca_step_parallel(const float* ws, const float* wd, const float* 
     pending_[off + tgt] = pend;
     ros_real[real * wplane + wcell] = best_ros;
   }
-  for (std::size_t real = 0; real < static_cast<std::size_t>(R_); ++real)
-    for (std::size_t wc = 0; wc < wplane; ++wc) {
-      const std::size_t c = (static_cast<std::size_t>(r0) + wc / ww) * nx_ + static_cast<std::size_t>(c0) + wc % ww;
-      ros_grid[c] = std::max(ros_grid[c], ros_real[real * wplane + wc]);
-    }
+  sweep_phase.stop();
+  profile::ScopedPhase ros_phase("fire.ca_ros_max");
+  // Maximum over realizations per window cell (max is order-free).
+  const long long n_wcells = static_cast<long long>(wplane);
+#pragma omp parallel for schedule(static)
+  for (long long wcl = 0; wcl < n_wcells; ++wcl) {
+    const std::size_t wc = static_cast<std::size_t>(wcl);
+    const std::size_t c = (static_cast<std::size_t>(r0) + wc / ww) * nx_ + static_cast<std::size_t>(c0) + wc % ww;
+    for (std::size_t real = 0; real < static_cast<std::size_t>(R_); ++real) ros_grid[c] = std::max(ros_grid[c], ros_real[real * wplane + wc]);
+  }
+  ros_phase.stop();
   commit_and_intensity(ros_grid, mst, t, dt);
 }
 
 void FireFront::commit_and_intensity(std::vector<float>& ros_grid, const float* mst, double t, double dt) {
+  profile::ScopedPhase commit_phase("fire.commit");
   const float limit = static_cast<float>(t + dt);
   const std::size_t plane = ny_ * nx_;
   // Pending arrivals exist only next to burning cells: the burning bounding
@@ -491,10 +545,12 @@ FireResult FireFront::run(const std::vector<float>& ws, const std::vector<float>
     if (parallel_rng) ca_step_parallel(w, d, m, t, dt_step, step, use_gpu);
     else ca_step_numpy(w, d, m, t, dt_step);
     if (spotting) {
+      profile::ScopedPhase spot_phase("fire.spotting");
       int n = spotting_step(w, d, t);
       if (n) SPRTZ_LOG_DEBUG("t=%.0f: RandomFront spotted %d new ignitions", t, n);
     }
     if (t >= next_out - 1e-9) {
+      profile::ScopedPhase snap_phase("fire.snapshots");
       snapshots_.push_back({t, fire_probability(), current_intensity()});
       next_out += cfg_.output_interval_seconds;
     }
@@ -597,6 +653,9 @@ std::string now_iso_utc() {
 }
 }  // namespace
 
+// Largest (y, x) float32 map stored as one chunk (Python MAX_MAP_CHUNK_BYTES).
+constexpr std::size_t kMaxFireMapChunkBytes = 256ULL * 1024ULL * 1024ULL;
+
 void write_netcdf(const std::string& path, const FireResult& r, const FireGridInfo& grid, const FireConfig& cfg,
                   const std::optional<std::string>& t_start) {
   const double dx = grid.dx, dy = grid.dy;
@@ -605,6 +664,8 @@ void write_netcdf(const std::string& path, const FireResult& r, const FireGridIn
   auto snaps = snaps_or_final(r);
   const std::size_t nt = snaps.size(), ny = r.ny, nx = r.nx;
   std::string tmp = path + ".tmp";
+  std::vector<float> prob, inten;
+  bool defer = false;
   {
     NcFile f = NcFile::create(tmp);
     f.def_dim("time", nt);
@@ -658,24 +719,42 @@ void write_netcdf(const std::string& path, const FireResult& r, const FireGridIn
       const std::vector<float>& values = std::string(name) == "lat" ? grid.lat : grid.lon;
       f.put_float(v, values.size() == ny * nx ? values : nan2);
     }
-    std::vector<float> prob, inten;
     for (const auto& s : snaps) {
       prob.insert(prob.end(), s.fire_probability.begin(), s.fire_probability.end());
       inten.insert(inten.end(), s.intensity.begin(), s.intensity.end());
     }
+    // One (y, x) map per chunk (Python firefront_io map_chunks): snapshots
+    // compress independently, in parallel when HDF5 direct writes exist.
+    const bool map_chunks = nt > 0 && ny * nx * sizeof(float) <= kMaxFireMapChunkBytes;
+    defer = map_chunks && h5direct::available();
     int fp = f.def_var("fire_probability", nct::FLOAT, {"time", "y", "x"}, true);
+    if (map_chunks) f.def_chunking(fp, {1, std::max<std::size_t>(ny, 1), std::max<std::size_t>(nx, 1)});
     f.att_text(fp, "units", "1");
     f.att_text(fp, "long_name", "probability of fire arrival (ensemble fraction)");
-    f.put_float(fp, prob);
+    if (!defer) f.put_float(fp, prob);
     int av = f.def_var("arrival_time", nct::FLOAT, {"y", "x"}, true);
     f.att_text(av, "units", "s");
     f.att_text(av, "long_name", "ensemble mean fire arrival time");
     f.put_float(av, r.arrival_time);
     int iv = f.def_var("intensity", nct::FLOAT, {"time", "y", "x"}, true);
+    if (map_chunks) f.def_chunking(iv, {1, std::max<std::size_t>(ny, 1), std::max<std::size_t>(nx, 1)});
     f.att_text(iv, "units", "kW m-1");
     f.att_text(iv, "long_name", "Byram fireline intensity");
-    f.put_float(iv, inten);
+    if (!defer) f.put_float(iv, inten);
     f.close();
+  }
+  if (defer) {
+    profile::ScopedPhase chunk_phase("fire.write_chunks");
+    bool ok = false;
+    if (auto w = h5direct::MapWriter::open(tmp))
+      ok = w->write_maps("fire_probability", 0, nt, prob.data(), nt) && w->write_maps("intensity", 0, nt, inten.data(), nt) && w->close();
+    if (!ok) {
+      SPRTZ_LOG_WARN("SpritzFire: parallel chunk compression unavailable; writing snapshots with NetCDF-C");
+      NcFile f = NcFile::open_write(tmp);
+      f.put_float(f.var_id("fire_probability"), prob);
+      f.put_float(f.var_id("intensity"), inten);
+      f.close();
+    }
   }
   fs::rename(tmp, path);
 }
@@ -705,10 +784,32 @@ void write_csv(const std::string& path, const FireResult& r) {
   {
     std::ofstream out(tmp, std::ios::binary);
     out << "row,col,fire_probability,arrival_time\r\n";
-    for (std::size_t row = 0; row < r.ny; ++row)
-      for (std::size_t col = 0; col < r.nx; ++col)
-        out << row << ',' << col << ',' << py_float_repr(r.fire_probability[row * r.nx + col]) << ','
-            << py_float_repr(r.arrival_time[row * r.nx + col]) << "\r\n";
+    // Rows are formatted in parallel blocks and written in row order, so
+    // the file is byte-identical to a serial write.
+    const long long n_rows = static_cast<long long>(r.ny);
+    const long long block = 64;
+    for (long long b0 = 0; b0 < n_rows; b0 += block * 16) {
+      const long long b1 = std::min(n_rows, b0 + block * 16);
+      std::vector<std::string> text(static_cast<std::size_t>((b1 - b0 + block - 1) / block));
+#pragma omp parallel for schedule(dynamic, 1)
+      for (long long q = 0; q < static_cast<long long>(text.size()); ++q) {
+        std::string& t = text[static_cast<std::size_t>(q)];
+        for (long long rl = b0 + q * block; rl < std::min(b1, b0 + (q + 1) * block); ++rl) {
+          const std::size_t row = static_cast<std::size_t>(rl);
+          for (std::size_t col = 0; col < r.nx; ++col) {
+            t += std::to_string(row);
+            t += ',';
+            t += std::to_string(col);
+            t += ',';
+            t += py_float_repr(r.fire_probability[row * r.nx + col]);
+            t += ',';
+            t += py_float_repr(r.arrival_time[row * r.nx + col]);
+            t += "\r\n";
+          }
+        }
+      }
+      for (const auto& t : text) out << t;
+    }
   }
   fs::rename(tmp, path);
 }
@@ -856,9 +957,17 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
   std::vector<float> wd(ny * nx, static_cast<float>(run_val("default_fire_wind_dir_rad", 1.5707963267948966)));
   fs::path fire_path = out / (interchange == "netcdf" ? "firefront.nc" : "firefront.json");
   auto write_products = [&](const FireResult& r) {
-    if (interchange == "netcdf") write_netcdf(fire_path.string(), r, grid_info, fire, schedule.origin_iso);
-    else write_json_result(fire_path.string(), r);
-    write_csv((out / "firefront.csv").string(), r);
+    profile::ScopedPhase write_phase("fire.write_products");
+    {
+      profile::ScopedPhase p1(interchange == "netcdf" ? "fire.write_netcdf" : "fire.write_json");
+      if (interchange == "netcdf") write_netcdf(fire_path.string(), r, grid_info, fire, schedule.origin_iso);
+      else write_json_result(fire_path.string(), r);
+    }
+    {
+      profile::ScopedPhase p2("fire.write_csv");
+      write_csv((out / "firefront.csv").string(), r);
+    }
+    profile::ScopedPhase p3("fire.write_geojson");
     write_json_file((out / "fire_perimeter.geojson").string(), geojson_perimeters(r.snapshots, ny, nx, 0.5));
   };
   if (allow_mpi && par.size() > 1 && fire.parallel != "serial") {
@@ -999,7 +1108,9 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
   }
   FireFront front(std::vector<float>(ny * nx, 0.0f), std::vector<std::int8_t>(ny * nx, 3), ny, nx, fire, cell_dx);
   if (!schedule.cells.empty()) front.schedule_ignitions(schedule.cells);
+  profile::ScopedPhase run_phase("fire.run");
   FireResult r = front.run(ws, wd, nullptr, 0.0, use_gpu);
+  run_phase.stop();
   if (par.is_root()) write_products(r);
   par.barrier();
   result.set("firefront", fire_path.string());

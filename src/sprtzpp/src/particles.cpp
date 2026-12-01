@@ -6,6 +6,7 @@
 // order, so particle clouds match the Python suite.  Sources are split across
 // MPI ranks (as in Python); per-particle advection is threaded with OpenMP.
 #include "sprtzpp/particles.hpp"
+#include "sprtzpp/profile.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -62,6 +63,27 @@ void vertical_boundary(double& z, double& mass, double ground, double top_m, boo
 
 // np.histogram2d bin lookup: searchsorted(edges, v, side="right") - 1 with the
 // rightmost edge included in the last bin; -1 when outside.
+// True when ``id`` is the identifier spritz::grid_receptors gives a field
+// cell: "G<iy>_<ix>" for one level, "G<iz>_<iy>_<ix>" otherwise (decimal,
+// no sign or leading zeros, indices inside the grid).
+bool is_grid_receptor_id(const std::string& id, std::size_t nz, std::size_t ny, std::size_t nx) {
+  if (id.size() < 2 || id[0] != 'G') return false;
+  std::vector<std::size_t> parts;
+  std::size_t pos = 1;
+  while (true) {
+    std::size_t end = id.find('_', pos);
+    std::string part = id.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+    if (part.empty() || part.size() > 18 || (part.size() > 1 && part[0] == '0')) return false;
+    for (char ch : part)
+      if (ch < '0' || ch > '9') return false;
+    parts.push_back(static_cast<std::size_t>(std::stoull(part)));
+    if (end == std::string::npos) break;
+    pos = end + 1;
+  }
+  if (nz == 1) return parts.size() == 2 && parts[0] < ny && parts[1] < nx;
+  return parts.size() == 3 && parts[0] < nz && parts[1] < ny && parts[2] < nx;
+}
+
 long bin_index(const std::vector<double>& edges, double v) {
   const std::size_t n = edges.size();
   if (!(v >= edges.front() && v <= edges.back())) return -1;
@@ -72,6 +94,7 @@ long bin_index(const std::vector<double>& edges, double v) {
 
 std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_path, const std::string& output,
                          const std::string& output_format, const RunOptions& options) {
+  profile::ScopedPhase setup_phase("particles.setup");
   auto& par = Parallel::instance();
   config.validate();
   TerrainFields terrain = spritz::terrain_fields_for_grid(options.terrain_input, config);
@@ -114,21 +137,34 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
   double ambient = num::nanmean(meteo.temperature.data);
   bool downwash = spritz::py_bool(config.run.find("stack_tip_downwash"), true);
 
-  auto receptors = spritz::model_receptors(config);
   auto levels = spritz::field_z_levels(config);
-  std::vector<Receptor> field_receptors;
-  if (mode == "grid" || mode == "both") field_receptors = spritz::grid_receptors(config, &levels);
-  std::set<std::string> field_ids;
-  for (const auto& r : field_receptors) field_ids.insert(r.id);
-  std::vector<Receptor> point_receptors;
-  for (const auto& r : receptors)
-    if (!field_ids.count(r.id)) point_receptors.push_back(r);
-  if (dense) receptors = point_receptors;
+  auto gx = config.grid.x(), gy = config.grid.y();
+  const std::size_t nx = gx.size(), ny = gy.size(), nz = levels.size();
+  const bool has_field = mode == "grid" || mode == "both";
+  std::vector<Receptor> receptors, point_receptors;
+  std::vector<char> is_field;  // per entry of ``receptors``
+  if (dense) {
+    // Dense fields never need per-cell receptor objects: the point
+    // receptors are the configured receptors that are not grid-cell ids
+    // (model_receptors returns only grid cells in "grid" mode).
+    if (mode == "both")
+      for (const auto& r : config.receptors)
+        if (!is_grid_receptor_id(r.id, nz, ny, nx)) point_receptors.push_back(r);
+    receptors = point_receptors;
+    is_field.assign(receptors.size(), 0);
+  } else {
+    receptors = spritz::model_receptors(config);
+    std::set<std::string> field_ids;
+    if (has_field)
+      for (const auto& r : spritz::grid_receptors(config, &levels)) field_ids.insert(r.id);
+    for (const auto& r : receptors) {
+      is_field.push_back(field_ids.count(r.id) > 0);
+      if (!is_field.back()) point_receptors.push_back(r);
+    }
+  }
   std::map<std::string, std::size_t> receptor_index;
   for (std::size_t i = 0; i < receptors.size(); ++i) receptor_index[receptors[i].id] = i;
 
-  auto gx = config.grid.x(), gy = config.grid.y();
-  const std::size_t nx = gx.size(), ny = gy.size(), nz = levels.size();
   std::vector<double> terrain_m = terrain.terrain_m ? *terrain.terrain_m : std::vector<double>(ny * nx, 0.0);
   spritz::WindSampler wind(meteo, config.grid.dx, config.grid.dy);
   std::vector<double> x_edges = {gx[0] - 0.5 * config.grid.dx}, y_edges = {gy[0] - 0.5 * config.grid.dy};
@@ -154,6 +190,7 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
   }
   const double output_interval = config.run.contains("output_interval_s") ? config.run.at("output_interval_s").as_double() : duration;
   std::vector<ConcRow> rows;
+  setup_phase.stop();
 
   for (std::size_t ti = 0; ti < times.size(); ++ti) {
     const double t = times[ti];
@@ -204,7 +241,10 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
         if (src.heat_release > 0.0) buoyancy += 8.8e-6 * src.heat_release;
         double momentum = std::max(src.exit_velocity, 0.0) * diameter / u;
         double penalty = downwash ? physics::stack_tip_downwash(release, diameter, src.exit_velocity, u) : 0.0;
-        for (std::size_t i = 0; i < count; ++i) {
+        const long long nc = static_cast<long long>(count);
+#pragma omp parallel for schedule(static)
+        for (long long ii = 0; ii < nc; ++ii) {
+          const std::size_t i = static_cast<std::size_t>(ii);
           double dist = std::max(plume_speed * std::max(travel[i], 1.0), 1.0);
           double x = std::max(dist, 1.0);
           double buoyant = buoyancy > 0.0 ? 1.6 * std::pow(buoyancy, 1.0 / 3.0) * std::pow(x, 2.0 / 3.0) / u : 0.0;
@@ -213,34 +253,54 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
           pz[i] += h - (ground + release);
         }
       }
-      std::vector<double> bweights(count, 1.0), us(count), vs(count), rnd(3 * count);
+      std::vector<double> bweights(count, 1.0), rnd(3 * count), rnd_next(3 * count);
+      profile::ScopedPhase advect_phase("particles.advect");
+      // Sequential RNG (bit-compatible stream): dx, dy, dz arrays in turn,
+      // one step after the other.  The draws do not depend on the particle
+      // positions, so the stream for step s + 1 is drawn by one thread while
+      // the others advect step s; the draw order, and hence every value, is
+      // that of the serial loop.
+      auto draw_step = [&](std::vector<double>& out) {
+        for (std::size_t i = 0; i < count; ++i) out[i] = rng.normal(0.0, std::sqrt(2.0 * kx * step_dt[i]));
+        for (std::size_t i = 0; i < count; ++i) out[count + i] = rng.normal(0.0, std::sqrt(2.0 * ky * step_dt[i]));
+        for (std::size_t i = 0; i < count; ++i) out[2 * count + i] = rng.normal(0.0, std::sqrt(2.0 * kz * step_dt[i]));
+      };
+      draw_step(rnd);
+      const long long n_count = static_cast<long long>(count);
       for (long long step = 0; step < advection_steps; ++step) {
-#pragma omp parallel for schedule(static)
-        for (long long ii = 0; ii < static_cast<long long>(count); ++ii) {
-          std::size_t i = static_cast<std::size_t>(ii);
-          double ct = release_time[i] + (static_cast<double>(step) + 0.5) * step_dt[i];
-          wind.sample(px[i], py[i], pz[i], ct, us[i], vs[i]);
+        const bool prefetch = step + 1 < advection_steps;
+#pragma omp parallel
+        {
+#pragma omp single nowait
+          if (prefetch) draw_step(rnd_next);
+          // Each particle samples the wind at its pre-step position, then
+          // moves; particles are independent, so the split is free.
+#pragma omp for schedule(dynamic, 2048)
+          for (long long ii = 0; ii < n_count; ++ii) {
+            std::size_t i = static_cast<std::size_t>(ii);
+            double ct = release_time[i] + (static_cast<double>(step) + 0.5) * step_dt[i];
+            double ui, vi;
+            wind.sample(px[i], py[i], pz[i], ct, ui, vi);
+            px[i] = px[i] + ui * step_dt[i] + rnd[i];
+            py[i] = py[i] + vi * step_dt[i] + rnd[count + i];
+            pz[i] = pz[i] + rnd[2 * count + i];
+            if (src.settling_velocity > 0.0) pz[i] = pz[i] - src.settling_velocity * step_dt[i];
+            double mass = 1.0;
+            vertical_boundary(pz[i], mass, 0.0, top_m, absorb, open_top);
+            bweights[i] *= mass;
+          }
         }
-        // Sequential RNG (bit-compatible stream): dx, dy, dz arrays in turn.
-        for (std::size_t i = 0; i < count; ++i) rnd[i] = rng.normal(0.0, std::sqrt(2.0 * kx * step_dt[i]));
-        for (std::size_t i = 0; i < count; ++i) rnd[count + i] = rng.normal(0.0, std::sqrt(2.0 * ky * step_dt[i]));
-        for (std::size_t i = 0; i < count; ++i) rnd[2 * count + i] = rng.normal(0.0, std::sqrt(2.0 * kz * step_dt[i]));
-#pragma omp parallel for schedule(static)
-        for (long long ii = 0; ii < static_cast<long long>(count); ++ii) {
-          std::size_t i = static_cast<std::size_t>(ii);
-          px[i] = px[i] + us[i] * step_dt[i] + rnd[i];
-          py[i] = py[i] + vs[i] * step_dt[i] + rnd[count + i];
-          pz[i] = pz[i] + rnd[2 * count + i];
-          if (src.settling_velocity > 0.0) pz[i] = pz[i] - src.settling_velocity * step_dt[i];
-          double mass = 1.0;
-          vertical_boundary(pz[i], mass, 0.0, top_m, absorb, open_top);
-          bweights[i] *= mass;
-        }
+        if (prefetch) rnd.swap(rnd_next);
       }
+      advect_phase.stop();
+      profile::ScopedPhase tally_phase("particles.tally");
       double loss = std::max(src.decay_rate, 0.0) + std::max(src.wet_scavenging, 0.0) + washout;
       loss += std::max(src.deposition_velocity + src.settling_velocity, 0.0) / std::max(sigma_z * 10.0, 1.0);
       std::vector<double> weights(count);
-      for (std::size_t i = 0; i < count; ++i) {
+      const long long n_w = static_cast<long long>(count);
+#pragma omp parallel for schedule(static)
+      for (long long ii = 0; ii < n_w; ++ii) {
+        const std::size_t i = static_cast<std::size_t>(ii);
         weights[i] = std::exp(-loss * travel[i]) * bweights[i];
         vertical_boundary(pz[i], weights[i], 0.0, top_m, absorb, open_top);
       }
@@ -248,28 +308,45 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
       const double point_volume = std::max(physics::PI * (receptor_radius * receptor_radius) * std::max(sigma_z, 1.0), 1.0);
       const double wet_rate = std::max(src.wet_scavenging, 0.0) + washout;
       const double r2 = receptor_radius * receptor_radius;
-      for (const auto& rec : point_receptors) {
-        auto it = receptor_index.find(rec.id);
-        if (it == receptor_index.end()) continue;
+      // Point receptors: each receptor's hit list keeps particle order, so
+      // receptors are evaluated in parallel and accumulated in order.
+      std::vector<double> point_value(point_receptors.size(), 0.0);
+      const long long n_points = static_cast<long long>(point_receptors.size());
+#pragma omp parallel for schedule(dynamic, 1)
+      for (long long jj = 0; jj < n_points; ++jj) {
+        const Receptor& rec = point_receptors[static_cast<std::size_t>(jj)];
         std::vector<double> hits;
         for (std::size_t i = 0; i < count; ++i) {
           double dz = (pz[i] - rec.z) * 0.2;
           double d2 = (px[i] - rec.x) * (px[i] - rec.x) + (py[i] - rec.y) * (py[i] - rec.y) + dz * dz;
           if (d2 <= r2) hits.push_back(weights[i]);
         }
-        double value = num::pairwise_sum(hits.data(), hits.size()) * particle_mass / point_volume * ff;
+        point_value[static_cast<std::size_t>(jj)] = num::pairwise_sum(hits.data(), hits.size()) * particle_mass / point_volume * ff;
+      }
+      for (std::size_t j = 0; j < point_receptors.size(); ++j) {
+        const Receptor& rec = point_receptors[j];
+        auto it = receptor_index.find(rec.id);
+        if (it == receptor_index.end()) continue;
+        double value = point_value[j];
         local_values[it->second * 3] += value;
         local_values[it->second * 3 + 1] += value * std::max(src.deposition_velocity, 0.0);
         local_values[it->second * 3 + 2] += value * wet_rate;
       }
-      if (!field_receptors.empty()) {
+      if (has_field) {
         const double cell_volume = std::max(config.grid.dx * config.grid.dy * std::max(sigma_z, 1.0), 1.0);
         std::vector<long> bx(count), by(count);
-        for (std::size_t i = 0; i < count; ++i) {
+#pragma omp parallel for schedule(static)
+        for (long long ii = 0; ii < n_w; ++ii) {
+          const std::size_t i = static_cast<std::size_t>(ii);
           bx[i] = bin_index(x_edges, px[i]);
           by[i] = bin_index(y_edges, py[i]);
         }
-        for (std::size_t k = 0; k < nz; ++k) {
+        // Dense fields: every level owns its slice of the field arrays and
+        // sums its particles in order, so levels run in parallel.
+        const long long n_levels = static_cast<long long>(nz);
+#pragma omp parallel for schedule(dynamic, 1) if (dense)
+        for (long long kk = 0; kk < n_levels; ++kk) {
+          const std::size_t k = static_cast<std::size_t>(kk);
           std::vector<double> mass_grid(ny * nx, 0.0);
           const double sz = std::max(sigma_z, 1.0);
           for (std::size_t i = 0; i < count; ++i) {
@@ -298,6 +375,7 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
         }
       }
     }
+    profile::ScopedPhase output_phase("particles.output");
     // Sum rank partials (0.0 + rank0 + rank1 + ...), as the Python allgather.
     std::vector<double> totals(local_values.size(), 0.0);
     if (par.size() > 1) {
@@ -327,7 +405,7 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
     }
     std::vector<ConcRow> time_rows;
     for (std::size_t i = 0; i < receptors.size(); ++i) {
-      ConcRow r = spritz::receptor_row(receptors[i], t, sdt, field_ids.count(receptors[i].id) > 0, terrain, config);
+      ConcRow r = spritz::receptor_row(receptors[i], t, sdt, is_field[i] != 0, terrain, config);
       r.concentration = 0.0 + totals[i * 3];
       r.dry_flux = 0.0 + totals[i * 3 + 1];
       r.wet_flux = 0.0 + totals[i * 3 + 2];
@@ -337,6 +415,7 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
     if (writer) writer->write_time(t, field_c, field_d, field_w, time_rows);
     if (par.is_root()) SPRTZ_LOG_INFO("Spritz particles: concentration output interval reached index=%zu output_time_s=%.0f", ti + 1, t);
   }
+  profile::ScopedPhase close_phase("particles.write_close");
   if (writer) writer->close();
   if (par.is_root() && !dense)
     spritz::write_concentration(output, rows, output_format, "Spritz particle concentration and deposition table");

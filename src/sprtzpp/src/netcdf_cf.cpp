@@ -1,4 +1,5 @@
 // Sprtz C++ implementation (sprtzpp) - MIT License, clean-room.
+#include "sprtzpp/log.hpp"
 #include "sprtzpp/netcdf_cf.hpp"
 
 #include <algorithm>
@@ -877,7 +878,7 @@ DenseConcentrationWriter::DenseConcentrationWriter(
     const std::vector<double>& z, const std::vector<PointTemplate>& points, const std::string& z_reference,
     const std::vector<double>* latitude, const std::vector<double>* longitude, const std::vector<double>* surface_altitude,
     const std::vector<double>* land_cover, const std::map<double, std::string>& datetimes)
-    : times_(times), nx_(x.size()), ny_(y.size()), nz_(z.size()), npoints_(points.size()) {
+    : path_(path), times_(times), nx_(x.size()), ny_(y.size()), nz_(z.size()), npoints_(points.size()) {
   if (!netcdf_available()) throw DataFormatError("direct dense NetCDF concentration writing requires NetCDF");
   file_ = NcFile::create(path);
   NcFile& f = file_;
@@ -954,6 +955,51 @@ DenseConcentrationWriter::DenseConcentrationWriter(
   bool has_ll = latitude && longitude;
   write_field_static(f, nx_, ny_, z, z_reference, latitude, longitude, surface_altitude, land_cover);
   def_field_vars(f, surface_altitude != nullptr, has_ll);
+  // Every definition and static variable is in place: hand the file to the
+  // HDF5 map writer so each time step's chunks are compressed in parallel.
+  if (h5direct::available() && nz_ * ny_ * nx_ > 0) {
+    file_.close();
+    direct_ = h5direct::MapWriter::open(path_);
+    if (!direct_) file_ = NcFile::open_write(path_);
+  }
+}
+
+DenseConcentrationWriter::DenseConcentrationWriter(DenseConcentrationWriter&&) noexcept = default;
+
+DenseConcentrationWriter::~DenseConcentrationWriter() {
+  try {
+    close();
+  } catch (...) {
+  }
+}
+
+void DenseConcentrationWriter::close() {
+  if (direct_) {
+    bool ok = direct_->close();
+    direct_.reset();
+    if (!ok) throw DataFormatError("HDF5 close failed for " + path_);
+  }
+  file_.close();
+}
+
+bool DenseConcentrationWriter::write_time_direct(std::size_t ti, const std::vector<double>& conc, const std::vector<double>& dry,
+                                                 const std::vector<double>& wet, const std::vector<double>& c,
+                                                 const std::vector<double>& d, const std::vector<double>& w) {
+  // Maps of time step ti are the flat map range [ti * nz, (ti + 1) * nz).
+  const std::size_t first = ti * nz_;
+  if (!direct_->write_maps("concentration_field", first, nz_, conc.data(), times_.size()) ||
+      !direct_->write_maps("dry_flux_field", first, nz_, dry.data(), times_.size()) ||
+      !direct_->write_maps("wet_flux_field", first, nz_, wet.data(), times_.size()))
+    return false;
+  if (!c.empty()) {
+    std::vector<std::size_t> s2 = {ti, 0}, c2 = {1, c.size()};
+    if (!direct_->write_slab("concentration", s2, c2, c.data()) || !direct_->write_slab("dry_flux", s2, c2, d.data()) ||
+        !direct_->write_slab("wet_flux", s2, c2, w.data()))
+      return false;
+  }
+  // Each completed frame becomes visible and durable before progress logs.
+  direct_->flush();
+  return true;
 }
 
 void DenseConcentrationWriter::write_time(double time_value, const std::vector<double>& conc, const std::vector<double>& dry,
@@ -961,17 +1007,25 @@ void DenseConcentrationWriter::write_time(double time_value, const std::vector<d
   auto it = std::find(times_.begin(), times_.end(), time_value);
   if (it == times_.end()) throw DataFormatError("time not declared in dense writer");
   std::size_t ti = static_cast<std::size_t>(it - times_.begin());
+  std::vector<double> c, d, w;
+  for (const auto& r : receptor_rows) {
+    c.push_back(r.concentration);
+    d.push_back(r.dry_flux);
+    w.push_back(r.wet_flux);
+  }
+  if (direct_) {
+    if (write_time_direct(ti, conc, dry, wet, c, d, w)) return;
+    // HDF5 refused the write: reopen with NetCDF-C and rewrite this step.
+    SPRTZ_LOG_WARN("dense concentration writer: parallel chunk compression failed for %s; continuing with NetCDF-C", path_.c_str());
+    direct_->close();
+    direct_.reset();
+    file_ = NcFile::open_write(path_);
+  }
   std::vector<std::size_t> start = {ti, 0, 0, 0}, count = {1, nz_, ny_, nx_};
   file_.put_double_slab(file_.var_id("concentration_field"), start, count, conc.data());
   file_.put_double_slab(file_.var_id("dry_flux_field"), start, count, dry.data());
   file_.put_double_slab(file_.var_id("wet_flux_field"), start, count, wet.data());
   if (!receptor_rows.empty()) {
-    std::vector<double> c, d, w;
-    for (const auto& r : receptor_rows) {
-      c.push_back(r.concentration);
-      d.push_back(r.dry_flux);
-      w.push_back(r.wet_flux);
-    }
     std::vector<std::size_t> s2 = {ti, 0}, c2 = {1, receptor_rows.size()};
     file_.put_double_slab(file_.var_id("concentration"), s2, c2, c.data());
     file_.put_double_slab(file_.var_id("dry_flux"), s2, c2, d.data());

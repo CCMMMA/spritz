@@ -17,10 +17,12 @@
 #include "sprtzpp/config.hpp"
 #include "sprtzpp/cuda_kernels.hpp"
 #include "sprtzpp/datetime.hpp"
+#include "sprtzpp/h5direct.hpp"
 #include "sprtzpp/log.hpp"
 #include "sprtzpp/netcdf.hpp"
 #include "sprtzpp/parallel.hpp"
 #include "sprtzpp/particles.hpp"
+#include "sprtzpp/profile.hpp"
 #include "sprtzpp/spritz.hpp"
 #include "sprtzpp/spritzfire.hpp"
 #include "sprtzpp/spritzmet.hpp"
@@ -152,6 +154,7 @@ Json run_dispersion(const Args& a, const SuiteConfig& cfg, const std::string& ba
       fs::copy_file(*mi, meteo, fs::copy_options::overwrite_existing);
     par.barrier();
   } else {
+    profile::ScopedPhase met_phase("run.spritzmet");
     spritzmet::run(cfg, meteo.string(), use_netcdf ? "netcdf" : "json", a.get_or("gpu-backend", ""));
   }
   std::vector<ConcRow> rows;
@@ -170,6 +173,7 @@ Json run_dispersion(const Args& a, const SuiteConfig& cfg, const std::string& ba
     throw ConfigurationError("backend must be gaussian or particles");
   }
   if (par.is_root()) {
+    profile::ScopedPhase post_phase("run.spritzpost");
     std::optional<double> threshold;
     if (const Json* t = cfg.run_value({"threshold"}); t && !t->is_null()) threshold = t->as_double();
     spritzpost::run(conc.string(), post.string(), threshold);
@@ -236,6 +240,8 @@ int cmd_doctor(const Args& a) {
   line("netcdf", netcdf_available(), netcdf_available() ? netcdf_library_version() : "not compiled in");
   line("mpi", Parallel::have_mpi(), Parallel::have_mpi() ? "compiled in" : "not compiled in");
   line("openmp", Parallel::have_openmp(), "threads=" + std::to_string(Parallel::omp_threads()));
+  // Parallel compression of NetCDF-4 map chunks (HDF5 direct chunk writes).
+  line("hdf5", h5direct::available(), h5direct::available() ? h5direct::library_version() + " direct chunk writes" : "not compiled in");
   int ndev = cuda::device_count();
   line("cuda", have_cuda_build() && ndev > 0, have_cuda_build() ? ("devices=" + std::to_string(ndev)) : "not compiled in");
   if (a.flag("require-netcdf") && !netcdf_available()) ok = false;
@@ -442,7 +448,11 @@ int main(int argc, char** argv) {
                                        "require-viz", "firms", "allow-synthetic"});
     log::configure(verbose || a.flag("verbose"));
     if (auto t = a.integer("threads")) Parallel::set_omp_threads(static_cast<int>(*t));
-    code = dispatch(cmd, a);
+    {
+      profile::ScopedPhase total("total " + cmd);
+      code = dispatch(cmd, a);
+    }
+    profile::report();
   } catch (const std::exception& e) {
     SPRTZ_LOG_ERROR("%s", e.what());
     code = 2;

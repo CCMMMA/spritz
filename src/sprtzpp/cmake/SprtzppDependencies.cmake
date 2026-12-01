@@ -1,4 +1,5 @@
-# Optional dependencies of sprtzpp_core: NetCDF-C, MPI, OpenMP and CUDA.
+# Optional dependencies of sprtzpp_core: NetCDF-C (with optional HDF5 direct
+# chunk writes), MPI, OpenMP and CUDA.
 #
 # Every dependency is optional and independent.  Each helper attaches the
 # dependency to ``target`` and records what was enabled in the
@@ -50,6 +51,49 @@ function(sprtzpp_use_netcdf target)
   endif()
   target_compile_definitions(${target} PUBLIC SPRTZPP_HAVE_NETCDF=1)
   set(SPRTZPP_WITH_NETCDF ON PARENT_SCOPE)
+  # HDF5 direct chunk writes (parallel compression of NetCDF-4 map chunks)
+  # use the HDF5 library under NetCDF-C: look in the NetCDF prefix first.
+  set(_nc_prefix "")
+  if(SPRTZPP_NC_CONFIG)
+    execute_process(COMMAND ${SPRTZPP_NC_CONFIG} --prefix OUTPUT_VARIABLE _nc_prefix OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  elseif(NETCDF_INCLUDE_DIR)
+    get_filename_component(_nc_prefix "${NETCDF_INCLUDE_DIR}" DIRECTORY)
+  endif()
+  sprtzpp_use_hdf5_direct(${target} "${_nc_prefix}")
+  set(SPRTZPP_WITH_HDF5_DIRECT ${SPRTZPP_WITH_HDF5_DIRECT} PARENT_SCOPE)
+  set(SPRTZPP_HDF5_LIBRARY "${SPRTZPP_HDF5_LIBRARY}" PARENT_SCOPE)
+endfunction()
+
+# ------------------------------------------------------- HDF5 direct chunks
+# Optional: without hdf5.h / libhdf5 / zlib the NetCDF-C writers are used.
+function(sprtzpp_use_hdf5_direct target nc_prefix)
+  set(SPRTZPP_WITH_HDF5_DIRECT OFF PARENT_SCOPE)
+  if(NOT SPRTZPP_ENABLE_HDF5_DIRECT)
+    return()
+  endif()
+  set(_hints)
+  if(nc_prefix)
+    list(APPEND _hints "${nc_prefix}")
+  endif()
+  if(DEFINED ENV{CONDA_PREFIX})
+    list(APPEND _hints "$ENV{CONDA_PREFIX}")
+  endif()
+  if(_hints)
+    find_path(SPRTZPP_HDF5_INCLUDE_DIR hdf5.h HINTS ${_hints} PATH_SUFFIXES include include/hdf5/serial NO_DEFAULT_PATH)
+    find_library(SPRTZPP_HDF5_LIBRARY NAMES hdf5 hdf5_serial HINTS ${_hints} PATH_SUFFIXES lib lib64 NO_DEFAULT_PATH)
+  endif()
+  find_path(SPRTZPP_HDF5_INCLUDE_DIR hdf5.h PATH_SUFFIXES hdf5/serial)
+  find_library(SPRTZPP_HDF5_LIBRARY NAMES hdf5 hdf5_serial)
+  find_package(ZLIB QUIET)
+  if(NOT (SPRTZPP_HDF5_INCLUDE_DIR AND SPRTZPP_HDF5_LIBRARY AND ZLIB_FOUND))
+    message(STATUS "sprtzpp: HDF5/zlib not found; NetCDF products are compressed by NetCDF-C (serial)")
+    return()
+  endif()
+  target_include_directories(${target} PRIVATE ${SPRTZPP_HDF5_INCLUDE_DIR})
+  target_link_libraries(${target} PUBLIC ${SPRTZPP_HDF5_LIBRARY} ZLIB::ZLIB)
+  target_compile_definitions(${target} PRIVATE SPRTZPP_HAVE_HDF5_DIRECT=1)
+  set(SPRTZPP_WITH_HDF5_DIRECT ON PARENT_SCOPE)
+  message(STATUS "sprtzpp: HDF5 direct chunk writes via ${SPRTZPP_HDF5_LIBRARY}")
 endfunction()
 
 # ----------------------------------------------------------------------- MPI

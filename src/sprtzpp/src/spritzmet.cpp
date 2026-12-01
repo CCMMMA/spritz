@@ -16,6 +16,8 @@
 // the grid-wide adjustments then run once on rank 0 on the gathered grid so
 // serial and MPI products are identical.
 #include "sprtzpp/spritzmet.hpp"
+#include "sprtzpp/profile.hpp"
+#include "sprtzpp/h5direct.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -732,13 +734,22 @@ void gradient_axis(const double* f, std::size_t ny, std::size_t nx, double h, bo
     }
 }
 
+// Horizontal divergence of every (y, x) slice; slices are independent, so
+// the OpenMP split over slices does not change any value.
 std::vector<double> divergence(const Field& u, const Field& v, double dx, double dy) {
   const std::size_t ny = u.shape[u.ndim() - 2], nx = u.shape.back(), plane = ny * nx;
-  std::vector<double> out(u.data.size()), a(plane), b(plane);
-  for (std::size_t s = 0; s < u.data.size() / plane; ++s) {
-    gradient_axis(u.data.data() + s * plane, ny, nx, dx, true, a.data());
-    gradient_axis(v.data.data() + s * plane, ny, nx, dy, false, b.data());
-    for (std::size_t c = 0; c < plane; ++c) out[s * plane + c] = a[c] + b[c];
+  std::vector<double> out(u.data.size());
+  const long long ns = static_cast<long long>(u.data.size() / plane);
+#pragma omp parallel
+  {
+    std::vector<double> a(plane), b(plane);
+#pragma omp for schedule(static)
+    for (long long sl = 0; sl < ns; ++sl) {
+      const std::size_t s = static_cast<std::size_t>(sl);
+      gradient_axis(u.data.data() + s * plane, ny, nx, dx, true, a.data());
+      gradient_axis(v.data.data() + s * plane, ny, nx, dy, false, b.data());
+      for (std::size_t c = 0; c < plane; ++c) out[s * plane + c] = a[c] + b[c];
+    }
   }
   return out;
 }
@@ -763,30 +774,51 @@ void apply_wind_operators(Field& u, Field& v, double dx, double dy, const WindPh
       throw DataFormatError("spacing, iterations, and relaxation must be positive and bounded");
     const std::size_t ny = u.shape[u.ndim() - 2], nx = u.shape.back(), plane = ny * nx;
     auto before = divergence(u, v, dx, dy);
-    std::vector<double> phi(before.size(), 0.0), next(before.size());
+    std::vector<double> phi(before.size(), 0.0);
     const double dx2 = dx * dx, dy2 = dy * dy, den = 2.0 / dx2 + 2.0 / dy2, r = p.relaxation;
-    for (long it = 0; it < p.iterations; ++it) {
-      const long long ns = static_cast<long long>(before.size() / plane);
-#pragma omp parallel for schedule(static)
-      for (long long s = 0; s < ns; ++s) {
-        const double* ph = phi.data() + static_cast<std::size_t>(s) * plane;
-        for (std::size_t j = 0; j < ny; ++j)
-          for (std::size_t i = 0; i < nx; ++i) {
-            std::size_t jm = j == 0 ? 0 : j - 1, jp = j + 1 == ny ? j : j + 1, im = i == 0 ? 0 : i - 1, ip = i + 1 == nx ? i : i + 1;
-            std::size_t k = static_cast<std::size_t>(s) * plane + j * nx + i;
-            double est = ((ph[j * nx + ip] + ph[j * nx + im]) / dx2 + (ph[jp * nx + i] + ph[jm * nx + i]) / dy2 - before[k]) / den;
-            next[k] = (1.0 - r) * phi[k] + r * est;
+    // Jacobi relaxation of the potential.  The stencil couples cells of one
+    // (y, x) slice only, so every slice runs all its iterations while its
+    // planes stay in cache (temporal blocking) instead of streaming the whole
+    // 3-D field through memory once per iteration.  The per-cell arithmetic
+    // and its order are unchanged, so results are bit-identical.
+    const long long ns = static_cast<long long>(before.size() / plane);
+#pragma omp parallel
+    {
+      std::vector<double> cur(plane), nxt(plane);
+#pragma omp for schedule(dynamic, 1)
+      for (long long sl = 0; sl < ns; ++sl) {
+        const std::size_t s = static_cast<std::size_t>(sl);
+        const double* b = before.data() + s * plane;
+        std::fill(cur.begin(), cur.end(), 0.0);
+        for (long it = 0; it < p.iterations; ++it) {
+          const double* ph = cur.data();
+          for (std::size_t j = 0; j < ny; ++j) {
+            const std::size_t jm = j == 0 ? 0 : j - 1, jp = j + 1 == ny ? j : j + 1;
+            for (std::size_t i = 0; i < nx; ++i) {
+              const std::size_t im = i == 0 ? 0 : i - 1, ip = i + 1 == nx ? i : i + 1, k = j * nx + i;
+              double est = ((ph[j * nx + ip] + ph[j * nx + im]) / dx2 + (ph[jp * nx + i] + ph[jm * nx + i]) / dy2 - b[k]) / den;
+              nxt[k] = (1.0 - r) * ph[k] + r * est;
+            }
           }
+          cur.swap(nxt);
+        }
+        std::copy(cur.begin(), cur.end(), phi.begin() + static_cast<long>(s * plane));
       }
-      phi.swap(next);
     }
-    std::vector<double> gx(plane), gy(plane);
-    for (std::size_t s = 0; s < before.size() / plane; ++s) {
-      gradient_axis(phi.data() + s * plane, ny, nx, dx, true, gx.data());
-      gradient_axis(phi.data() + s * plane, ny, nx, dy, false, gy.data());
-      for (std::size_t c = 0; c < plane; ++c) {
-        u.data[s * plane + c] = u.data[s * plane + c] - gx[c];
-        v.data[s * plane + c] = v.data[s * plane + c] - gy[c];
+    // Subtract the potential gradient slice by slice (independent slices).
+    const long long n_slices = static_cast<long long>(before.size() / plane);
+#pragma omp parallel
+    {
+      std::vector<double> gx(plane), gy(plane);
+#pragma omp for schedule(static)
+      for (long long sl = 0; sl < n_slices; ++sl) {
+        const std::size_t s = static_cast<std::size_t>(sl);
+        gradient_axis(phi.data() + s * plane, ny, nx, dx, true, gx.data());
+        gradient_axis(phi.data() + s * plane, ny, nx, dy, false, gy.data());
+        for (std::size_t c = 0; c < plane; ++c) {
+          u.data[s * plane + c] = u.data[s * plane + c] - gx[c];
+          v.data[s * plane + c] = v.data[s * plane + c] - gy[c];
+        }
       }
     }
     auto after = divergence(u, v, dx, dy);
@@ -822,6 +854,7 @@ LocalMeteorology downscale_wrf_to_local_grid(const spritzwrf::WRFField& wrf, con
   met.latitude.resize(plane);
   met.longitude.resize(plane);
   LocalAEQD proj(o.center_lat, o.center_lon);
+  profile::ScopedPhase grid_phase("spritzmet.target_grid");
   for (std::size_t j = 0; j < ny; ++j)
     for (std::size_t i = 0; i < nx; ++i) {
       std::size_t k = j * nx + i;
@@ -831,7 +864,9 @@ LocalMeteorology downscale_wrf_to_local_grid(const spritzwrf::WRFField& wrf, con
       met.longitude[k] = ll.first;
       met.latitude[k] = ll.second;
     }
+  grid_phase.stop();
   SPRTZ_LOG_INFO("SpritzMet: local latitude/longitude grid ready");
+  profile::ScopedPhase idw_phase("spritzmet.idw");
   // Step 1: one reusable IDW plan in projected metres for this rank's rows.
   Range rows = par.partition(ny);
   const std::size_t src_plane = wrf.latitude.data.size();
@@ -864,10 +899,12 @@ LocalMeteorology downscale_wrf_to_local_grid(const spritzwrf::WRFField& wrf, con
   if (wrf.temperature_2m_c) t2 = downscale_stack(*wrf.temperature_2m_c, src_plane, plan, rows, ny, nx, use_gpu, "temperature_2m_c");
   if (wrf.relative_humidity_2m)
     rh2 = downscale_stack(*wrf.relative_humidity_2m, src_plane, plan, rows, ny, nx, use_gpu, "relative_humidity_2m");
+  idw_phase.stop();
   if (!par.is_root()) {
     par.barrier();
     return met;
   }
+  profile::ScopedPhase post_phase("spritzmet.surface_thermo");
 
   const auto& dem = o.dem_elevation_m;
   const auto& lc = o.land_cover;
@@ -994,7 +1031,9 @@ LocalMeteorology downscale_wrf_to_local_grid(const spritzwrf::WRFField& wrf, con
   // Step 7: optional physics operators.
   Json physics_meta = Json::object();
   physics_meta.set("physics_operators_enabled", false);
+  post_phase.stop();
   if (o.physics && (o.physics->stability || o.physics->mass_consistency)) {
+    profile::ScopedPhase physics_phase("spritzmet.wind_operators");
     apply_wind_operators(u, v, o.dx_m, o.dy_m, *o.physics, physics_meta);
     physics_meta.set("physics_operators_enabled", true);
   }
@@ -1015,6 +1054,7 @@ LocalMeteorology downscale_wrf_to_local_grid(const spritzwrf::WRFField& wrf, con
   }
   std::string level_kind = wrf.metadata.contains("level_meters_kind") ? wrf.metadata.at("level_meters_kind").as_string() : "height_above_ground";
   // Step 8a: log-law profile constraint.
+  profile::ScopedPhase vertical_phase("spritzmet.vertical_profile");
   Json profile_meta = Json::object();
   if (!levels) {
     profile_meta.set("vertical_wind_profile_constraint", false);
@@ -1221,6 +1261,7 @@ LocalMeteorology downscale_wrf_to_local_grid(const spritzwrf::WRFField& wrf, con
       below_meta.set("below_ground_wind_mask_rule", "mask levels where DEM elevation is greater than z");
     }
   }
+  vertical_phase.stop();
   // Metadata in the Python merge order.
   Json meta = Json::object();
   for (const Json* part : {&surface_meta, &optional_meta, &station_meta, &profile_meta, &anchor_meta, &below_meta, &diag10_meta,
@@ -1304,14 +1345,21 @@ Json attribute_value(const Json& value) {
   return Json(value.as_string());
 }
 
+// Element-wise diagnostics: every element is independent, so the OpenMP
+// split does not change any value.
 std::vector<double> wind_speed(const Field& u, const Field& v) {
   std::vector<double> s(u.data.size());
-  for (std::size_t i = 0; i < s.size(); ++i) s[i] = std::hypot(u.data[i], v.data[i]);
+  const long long n = static_cast<long long>(s.size());
+#pragma omp parallel for schedule(static)
+  for (long long i = 0; i < n; ++i) s[static_cast<std::size_t>(i)] = std::hypot(u.data[static_cast<std::size_t>(i)], v.data[static_cast<std::size_t>(i)]);
   return s;
 }
 std::vector<double> wind_dir(const Field& u, const Field& v) {
   std::vector<double> s(u.data.size());
-  for (std::size_t i = 0; i < s.size(); ++i) s[i] = num::wind_from_direction(u.data[i], v.data[i]);
+  const long long n = static_cast<long long>(s.size());
+#pragma omp parallel for schedule(static)
+  for (long long i = 0; i < n; ++i)
+    s[static_cast<std::size_t>(i)] = num::wind_from_direction(u.data[static_cast<std::size_t>(i)], v.data[static_cast<std::size_t>(i)]);
   return s;
 }
 
@@ -1457,6 +1505,8 @@ std::string write_local_meteorology(const std::string& path, const LocalMeteorol
     throw DataFormatError("precipitation_rate shape must match wind time/y/x");
   // Write to a temporary file and rename so readers never see a partial frame set.
   std::string tmp = path + ".tmp";
+  std::vector<MetItem> items;
+  std::vector<const MetItem*> deferred;
   {
     NcFile f = NcFile::create(tmp);
     // Unlimited time so checkpoints can append frames (append_local_meteorology).
@@ -1505,16 +1555,22 @@ std::string write_local_meteorology(const std::string& path, const LocalMeteorol
     }
     f.att_text(z, "axis", "Z");
     f.att_text(z, "positive", "up");
-    std::vector<MetItem> items = meteorology_items(met);
+    items = meteorology_items(met);
+    // Map-chunked time series are written after NetCDF-C has closed the file,
+    // with their chunks compressed in parallel (h5direct); NetCDF-C writes
+    // everything else, and every deferred item when HDF5 is unavailable.
+    const bool direct = h5direct::available();
     for (const auto& it : items) {
       int var = f.def_var(it.name, nct::DOUBLE, it.dims, deflate_level > 0, std::max(deflate_level, 1));
       // One chunk per (y, x) map, as Python map_chunks.
       const std::size_t nd = it.dims.size();
+      bool map_chunked = false;
       if (nd >= 3 && it.dims[nd - 2] == "y" && it.dims[nd - 1] == "x" && ny * nx * 8 <= kMaxMapChunkBytes) {
         std::vector<std::size_t> chunks(nd, 1);
         chunks[nd - 2] = std::max<std::size_t>(ny, 1);
         chunks[nd - 1] = std::max<std::size_t>(nx, 1);
         f.def_chunking(var, chunks);
+        map_chunked = true;
       }
       f.att_text(var, "long_name", it.long_name);
       if (it.name == "x") annotate_local_x(f, var, it.long_name);
@@ -1525,9 +1581,31 @@ std::string write_local_meteorology(const std::string& path, const LocalMeteorol
         f.att_text(var, "units", it.units);
         f.att_text(var, "coordinates", spatiotemporal_coordinates(it.dims));
       }
-      put_item(f, var, it, 0, nt, nz, ny, nx);
+      if (direct && map_chunked && it.dims.front() == "time") deferred.push_back(&it);
+      else put_item(f, var, it, 0, nt, nz, ny, nx);
     }
     f.close();
+  }
+  if (!deferred.empty()) {
+    profile::ScopedPhase direct_phase("spritzmet.write_chunks");
+    std::size_t done = 0;
+    if (auto w = h5direct::MapWriter::open(tmp)) {
+      for (; done < deferred.size(); ++done) {
+        const MetItem& it = *deferred[done];
+        const std::size_t maps = it.dims.size() == 4 ? nt * nz : nt;
+        if (!w->write_maps(it.name, 0, maps, it.values.data(), nt)) break;
+      }
+      if (!w->close()) done = 0;
+    }
+    if (done < deferred.size()) {
+      // HDF5 refused a dataset: NetCDF-C writes the remaining items.
+      SPRTZ_LOG_WARN("SpritzMet: parallel chunk compression unavailable for %s; writing with NetCDF-C",
+                     deferred[done]->name.c_str());
+      NcFile f = NcFile::open_write(tmp);
+      for (std::size_t k = done; k < deferred.size(); ++k)
+        put_item(f, f.var_id(deferred[k]->name), *deferred[k], 0, nt, nz, ny, nx);
+      f.close();
+    }
   }
   fs::rename(tmp, path);
   return "NetCDF-CF";

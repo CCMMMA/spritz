@@ -28,6 +28,7 @@ option(SPRTZPP_ENABLE_OPENMP "Build with OpenMP when found" ON)
 option(SPRTZPP_ENABLE_CUDA "Build CUDA kernels (requires the CUDA toolkit)" OFF)
 option(SPRTZPP_ENABLE_NETCDF "Build with NetCDF-C when found" ON)
 option(SPRTZPP_REQUIRE_NETCDF "Fail the configuration when NetCDF-C is not found" OFF)
+option(SPRTZPP_ENABLE_HDF5_DIRECT "Compress NetCDF-4 map chunks in parallel (HDF5 direct chunk writes) when HDF5 is found" ON)
 option(SPRTZPP_BUILD_TESTS "Build ctest unit and smoke tests" ON)
 option(SPRTZPP_INSTALL_DEVELOPMENT "Install headers, the static library and the CMake package" ON)
 set(SPRTZPP_NC_CONFIG "" CACHE FILEPATH "nc-config executable used to locate NetCDF-C (static builds supported)")
@@ -53,8 +54,8 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
 
 # ------------------------------------------------------------- core library
 add_library(sprtzpp_core STATIC
-  src/config.cpp src/datetime.cpp src/geodesy.cpp src/json.cpp src/log.cpp src/netcdf.cpp src/netcdf_cf.cpp
-  src/parallel.cpp src/particles.cpp src/rng.cpp src/spritz.cpp src/spritzfire.cpp src/spritzmet.cpp
+  src/config.cpp src/datetime.cpp src/geodesy.cpp src/h5direct.cpp src/json.cpp src/log.cpp src/netcdf.cpp src/netcdf_cf.cpp
+  src/parallel.cpp src/particles.cpp src/profile.cpp src/rng.cpp src/spritz.cpp src/spritzfire.cpp src/spritzmet.cpp
   src/spritzmet_workflow.cpp src/spritzpost.cpp src/spritzwrf.cpp)
 add_library(sprtzpp::core ALIAS sprtzpp_core)
 set_target_properties(sprtzpp_core PROPERTIES EXPORT_NAME core OUTPUT_NAME sprtzpp POSITION_INDEPENDENT_CODE ON)
@@ -139,4 +140,4 @@ endif()
 
 # ------------------------------------------------------------------ summary
 message(STATUS "sprtzpp ${PROJECT_VERSION}: NetCDF=${SPRTZPP_WITH_NETCDF} MPI=${SPRTZPP_WITH_MPI} "
-               "OpenMP=${SPRTZPP_WITH_OPENMP} CUDA=${SPRTZPP_WITH_CUDA} prefix=${CMAKE_INSTALL_PREFIX}")
+               "OpenMP=${SPRTZPP_WITH_OPENMP} CUDA=${SPRTZPP_WITH_CUDA} HDF5-direct=${SPRTZPP_WITH_HDF5_DIRECT} prefix=${CMAKE_INSTALL_PREFIX}")

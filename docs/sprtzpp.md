@@ -111,6 +111,7 @@ cmake --install build/sprtzpp --prefix "$HOME/.local"
 | --- | --- | --- |
 | `SPRTZPP_ENABLE_NETCDF` | `ON` | NetCDF-C via `nc-config` (static installations supported); without it only JSON interchange is available. |
 | `SPRTZPP_REQUIRE_NETCDF` | `OFF` | Fail the configuration instead of building JSON-only when NetCDF-C is missing. |
+| `SPRTZPP_ENABLE_HDF5_DIRECT` | `ON` | Compress NetCDF-4 map chunks with the OpenMP team (HDF5 direct chunk writes). Uses the `hdf5` library and zlib found in the NetCDF-C prefix (or `CONDA_PREFIX`); without them NetCDF-C compresses serially. |
 | `SPRTZPP_NC_CONFIG` | auto | Path of the `nc-config` to use. |
 | `SPRTZPP_NETCDF_EXTRA_LIBS` | empty | Extra flags for static NetCDF chains, e.g. `-lssl -lcrypto`. |
 | `SPRTZPP_ENABLE_MPI` | `ON` | OpenMPI/MPICH distributed ranks. |
@@ -228,9 +229,21 @@ can be read from the logs.
   The binary calls `MPI_Init` only when a launcher reports more than one rank
   (or `SPRTZPP_FORCE_MPI_INIT` is set), so a plain or single-task `srun`
   invocation runs serially without an MPI runtime.
-- **OpenMP.** Loops over receptors, IDW target nodes, particle advection and
-  fire CA cells. Every loop writes to disjoint cells or uses ordered
-  reductions, so results do not depend on the thread count.
+- **OpenMP.** Loops over receptors, IDW target nodes, Gaussian grid cells and
+  the grid reorder, particle advection, tallies (receptors, bins, levels) and
+  fire CA cells, slices of the mass-consistency operator (each slice runs all
+  its Jacobi iterations while its planes stay in cache, with unchanged
+  per-cell arithmetic), divergence/gradient slices,
+  wind speed/direction diagnostics, NetCDF chunk compression and SpritzFire
+  CSV formatting. Every loop writes to disjoint cells or uses ordered
+  reductions, so results do not depend on the thread count. Two sequential
+  random streams stay serial but are overlapped with parallel work without
+  changing the draw order: the particle backend draws the displacements of
+  step s + 1 on one thread while the others advect step s, and the SpritzFire
+  CA step consumes realization candidate lists in realization order while the
+  rest of the team builds the next lists (probability, rate of spread and
+  arrival time are precomputed in the parallel sweep). See
+  [openmp_scaling.md](openmp_scaling.md).
 - **CUDA.** `puff_grid_kernel` (Gaussian puff concentration grid), `idw_kernel`
   (IDW weight application with the same pairwise summation order) and
   `fire_kernel` (CA step; used only with `fire.rng_mode = "parallel"`, otherwise the
@@ -239,24 +252,42 @@ can be read from the logs.
 - **Time frames.** `spritzmet-wrf` schedules hourly WRF frames: with
   `--decomposition frames` (the `auto` default when frames ≥ ranks)
   each rank owns `min(OMP_NUM_THREADS, ceil(frames / ranks))` frames per batch
-  (Python applies the same cap to worker processes), downscales them with the
-  serial kernel in an OpenMP loop, and sends them to rank 0 (MPI point-to-point,
-  tag 7100). `--decomposition rows` keeps the target-row partition described
+  (Python applies the same cap to worker processes), downscales them in an
+  OpenMP loop over frames (`proc_bind(spread)`), and sends them to rank 0 (MPI
+  point-to-point, tag 7100). When there are more threads than frames, each
+  frame gets a nested team of `OMP_NUM_THREADS / frames` threads for its own
+  kernel loops (Jacobi sweeps, IDW, divergence), so 4 frames still use 8 or 16
+  cores. `--decomposition rows` keeps the target-row partition described
   above. WRF files are read serially because NetCDF-C/HDF5 is not thread-safe.
   The IDW neighbour plan is cached across frames by exact geometry (a
   mutex-protected cache of 8 plans, as Python's LRU). See
   [parallelization.md](parallelization.md#spritzwrf--spritzmet-time-frame-scheduling).
 - **I/O.** Rank 0 writes NetCDF atomically (temporary file plus rename). Map
-  variables are chunked `(1, 1, ny, nx)`, so each streamed write compresses
-  exactly one map. Dense dispersion fields use zlib level 2 and an
-  asynchronous writer (`std::async`, one outstanding frame) that overlaps
-  compression of frame t with the computation of frame t + 1. `spritzmet-wrf`
+  variables are chunked `(1, 1, ny, nx)` (SpritzFire snapshots `(1, ny, nx)`,
+  in Python too), so each chunk holds exactly one map. When sprtzpp is built
+  with HDF5 (`hdf5` line of `sprtzpp doctor`, CMake option
+  `SPRTZPP_ENABLE_HDF5_DIRECT`, on by default and found next to NetCDF-C),
+  NetCDF-C defines the file and writes coordinates and metadata, then the
+  map chunks of SpritzMet products, dense concentration fields and SpritzFire
+  snapshots are shuffled and deflated by the OpenMP team and stored with HDF5
+  direct chunk writes (`include/sprtzpp/h5direct.hpp`). The encoded chunks
+  are those of the HDF5 filter pipeline (same filters, level and allocated
+  size), so readers see the same file; unsupported pipelines fall back to
+  HDF5/NetCDF-C writes. Dense dispersion fields use zlib level 2; a
+  single-threaded run, or a build without HDF5, keeps the asynchronous writer
+  (`std::async`, one outstanding frame) that overlaps compression of frame t
+  with the computation of frame t + 1. `spritzmet-wrf`
   checkpoints every `--checkpoint-interval` frames (default 6, 0 = final only):
   the first write creates the product, later ones append the new frames to the
   unlimited `time` dimension (`append_local_meteorology`), so output I/O is
-  O(frames) rather than a rewrite of the growing file. The remaining serial
-  floor is zlib compression in HDF5; `--netcdf-deflate-level 0` removes it at
-  the cost of larger files (see [performance.md](performance.md)).
+  O(frames) rather than a rewrite of the growing file. Checkpoint appends are
+  still compressed by NetCDF-C on one thread; `--netcdf-deflate-level 0`
+  removes that cost at the cost of larger files (see
+  [performance.md](performance.md)).
+- **Profiling.** `--verbose` logs the wall-clock seconds of every model phase
+  at the end of a command (`phase spritzmet.write_chunks: 2.1 s (1 calls)`,
+  `include/sprtzpp/profile.hpp`); phases that do not shrink with threads are
+  the serial fraction.
 - **Failures.** An exception on any rank calls `MPI_Abort`
   (`Parallel::abort`), so peers never hang in a collective.
 

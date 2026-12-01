@@ -6,14 +6,18 @@
 // tolerances elsewhere.
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 #include "sprtzpp/config.hpp"
 #include "sprtzpp/datetime.hpp"
 #include "sprtzpp/geodesy.hpp"
+#include "sprtzpp/h5direct.hpp"
 #include "sprtzpp/json.hpp"
 #include "sprtzpp/log.hpp"
+#include "sprtzpp/netcdf.hpp"
 #include "sprtzpp/numerics.hpp"
 #include "sprtzpp/physics.hpp"
 #include "sprtzpp/rng.hpp"
@@ -133,6 +137,66 @@ static void test_fire() {
   CHECK(wide.arrived()[5 * big + 5] == 600.0f);
 }
 
+// Parallel chunk encoding (h5direct): HDF5 shuffle layout, and a NetCDF-4
+// file whose map chunks are written directly reads back the same values as
+// NetCDF-C writes (direct path, float path and pipeline fallback).
+static void test_h5direct() {
+  const double two[2] = {1.0, -2.5};
+  auto raw = reinterpret_cast<const unsigned char*>(two);
+  auto sh = h5direct::encode_chunk(raw, sizeof(two), sizeof(double), true, -1);
+  CHECK(sh.size() == sizeof(two));
+  for (std::size_t j = 0; j < sizeof(double); ++j) {
+    CHECK(sh[2 * j] == raw[j]);
+    CHECK(sh[2 * j + 1] == raw[sizeof(double) + j]);
+  }
+  auto plain = h5direct::encode_chunk(raw, sizeof(two), sizeof(double), false, -1);
+  CHECK(std::memcmp(plain.data(), raw, sizeof(two)) == 0);
+  if (!netcdf_available() || !h5direct::available()) return;
+  const std::string path = (std::filesystem::temp_directory_path() / "sprtzpp_h5direct_test.nc").string();
+  const std::size_t nt = 3, nz = 2, ny = 5, nx = 7, plane = ny * nx;
+  std::vector<double> a(nt * nz * plane), b(nt * plane);
+  std::vector<float> c(nt * plane);
+  for (std::size_t i = 0; i < a.size(); ++i) a[i] = std::sin(0.37 * static_cast<double>(i)) * 10.0 + (i % 11 == 0 ? std::nan("") : 0.0);
+  for (std::size_t i = 0; i < b.size(); ++i) b[i] = 0.5 * static_cast<double>(i % 13);
+  for (std::size_t i = 0; i < c.size(); ++i) c[i] = static_cast<float>(i) * 0.25f;
+  {
+    NcFile f = NcFile::create(path);
+    f.def_dim("time", NcFile::kUnlimited);
+    f.def_dim("z", nz);
+    f.def_dim("y", ny);
+    f.def_dim("x", nx);
+    int va = f.def_var("a", nct::DOUBLE, {"time", "z", "y", "x"}, true, 4);
+    f.def_chunking(va, {1, 1, ny, nx});
+    int vb = f.def_var("b", nct::DOUBLE, {"time", "y", "x"}, true, 2);
+    f.def_chunking(vb, {2, ny, nx});  // not one map per chunk: HDF5 pipeline fallback
+    int vc = f.def_var("c", nct::FLOAT, {"time", "y", "x"}, true, 4);
+    f.def_chunking(vc, {1, ny, nx});
+    f.close();
+  }
+  {
+    auto w = h5direct::MapWriter::open(path);
+    CHECK(w != nullptr);
+    if (!w) return;
+    CHECK(w->write_maps("a", 0, 2, a.data(), nt));  // two calls, as streamed time steps
+    CHECK(w->write_maps("a", 2, nt * nz - 2, a.data() + 2 * plane, nt));
+    CHECK(w->write_maps("b", 0, nt, b.data(), nt));
+    CHECK(w->write_maps("c", 0, nt, c.data(), nt));
+    CHECK(!w->write_maps("missing", 0, 1, b.data(), nt));
+    CHECK(w->close());
+  }
+  NcFile f = NcFile::open(path);
+  CHECK(f.dim_len("time") == nt);
+  auto ra = f.get_double("a"), rb = f.get_double("b"), rc = f.get_double("c");
+  CHECK(ra.size() == a.size() && rb.size() == b.size() && rc.size() == c.size());
+  bool same = ra.size() == a.size();
+  for (std::size_t i = 0; same && i < a.size(); ++i) same = std::isnan(a[i]) ? std::isnan(ra[i]) : ra[i] == a[i];
+  CHECK(same);
+  for (std::size_t i = 0; i < rb.size() && i < b.size(); ++i) CHECK(rb[i] == b[i]);
+  for (std::size_t i = 0; i < rc.size() && i < c.size(); ++i) CHECK(rc[i] == static_cast<double>(c[i]));
+  f.close();
+  std::filesystem::remove(path);
+}
+
 int main() {
   log::configure(false);
   test_rng();
@@ -142,6 +206,7 @@ int main() {
   test_geodesy();
   test_physics();
   test_fire();
+  test_h5direct();
   if (failures) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);
     return 1;

@@ -15,6 +15,13 @@ metres built from `grid.x0/y0/dx/dy`, ascending northward. Opt-in random
 modes are recorded in the global attribute `rng_mode`. Files are written to a
 temporary name and renamed atomically.
 
+`fire_probability` and `intensity` are zlib-compressed with byte shuffle and
+chunked one snapshot per chunk, `(1, ny, nx)`, in both implementations,
+whenever a float32 map fits in 256 MiB (otherwise the library default
+chunking is used). sprtzpp compresses these chunks in parallel with OpenMP
+when built with HDF5 direct chunk writes. The stored bytes are the same as
+serial compression produces.
+
 When `netCDF4` is not installed, Sprtz writes a JSON fallback with the same logical fields.
 
 ## References
