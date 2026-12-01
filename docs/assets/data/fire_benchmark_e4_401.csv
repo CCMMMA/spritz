@@ -1,0 +1,15 @@
+host,implementation,variant,rng_mode,threads,ranks,seconds,speedup,parity,max_abs_diff
+e4-norm-gn,python,serial,numpy,1,1,3.1876,1.000,n/a,nan
+e4-norm-gn,python,serial-parallel-rng,parallel,1,1,3.5170,0.906,n/a,nan
+e4-norm-gn,python,mpi4,numpy,1,4,2.3516,1.356,n/a,nan
+e4-norm-gn,cpp,serial,numpy,1,1,1.5318,2.081,ok,0.0
+e4-norm-gn,cpp,openmp32,numpy,32,1,1.0940,2.914,ok,0.0
+e4-norm-gn,cpp,parallel-rng-omp1,parallel,1,1,2.1544,1.480,ok,0.0
+e4-norm-gn,cpp,parallel-rng-omp2,parallel,2,1,1.6115,1.978,ok,0.0
+e4-norm-gn,cpp,parallel-rng-omp4,parallel,4,1,1.3340,2.389,ok,0.0
+e4-norm-gn,cpp,parallel-rng-omp8,parallel,8,1,1.2131,2.628,ok,0.0
+e4-norm-gn,cpp,parallel-rng-omp16,parallel,16,1,1.1728,2.718,ok,0.0
+e4-norm-gn,cpp,parallel-rng-omp32,parallel,32,1,1.2047,2.646,ok,0.0
+e4-norm-gn,cpp,mpi4,numpy,1,4,1.1314,2.817,ok,0.0
+e4-norm-gn,cpp,mpi4x8-parallel-rng,parallel,8,4,1.1363,2.805,n/a,nan
+e4-norm-gn,cpp,cuda,parallel,1,1,1.5042,2.119,ok,0.0

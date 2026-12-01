@@ -56,3 +56,18 @@ def test_json_directory_comparison(tmp_path):
     (cand / "post.json").write_text(json.dumps({"receptors": {"R1": {"max": 1.0 + 1e-12}}, "history": "b"}), encoding="utf-8")
     reports = compare_path(ref, cand, 1e-9, 1e-9)
     assert len(reports) == 1 and reports[0].ok
+
+
+def test_geodesy_float32_coordinates_accept_one_ulp_only():
+    ref = np.array([14.42599964], dtype=np.float32).astype(float)
+    one_ulp = np.nextafter(np.float32(ref[0]), np.float32(20.0)).astype(float)
+    two_ulp = np.nextafter(np.float32(one_ulp), np.float32(20.0)).astype(float)
+    plain = Report("lon")
+    _numeric_diff(np.array([one_ulp]), ref, 1e-9, 1e-9, plain, "lon")
+    assert not plain.ok
+    relaxed = Report("lon")
+    _numeric_diff(np.array([one_ulp]), ref, 1e-9, 1e-9, relaxed, "lon", ulp32=True)
+    assert relaxed.ok
+    strict = Report("lon")
+    _numeric_diff(np.array([two_ulp]), ref, 1e-9, 1e-9, strict, "lon", ulp32=True)
+    assert not strict.ok

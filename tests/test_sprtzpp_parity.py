@@ -34,6 +34,11 @@ CASES = [
     ("minimal.json", "gaussian", "netcdf"),
     ("minimal.json", "particles", "netcdf"),
     ("wildfire_minimal.json", "firefront", "netcdf"),
+    # Georeferenced timed ignitions, > 127 cells, CF absolute time axis.
+    ("wildfire_scenario.json", "firefront", "netcdf"),
+    ("wildfire_scenario.json", "fire+puff", "netcdf"),
+    # Opt-in counter-based RNG with RandomFront spotting.
+    ("wildfire_scenario_parallel.json", "firefront", "netcdf"),
 ]
 
 

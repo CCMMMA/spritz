@@ -26,6 +26,8 @@ from sprtz.logging import LOG_DATE_FORMAT, LOG_FORMAT_VERBOSE
 LOGGER = logging.getLogger("sprtz.plotter")
 PLOTTER_MODES = ("map", "profile", "profiler", "render3d", "3d")
 
+# Dynamic range (decades below the maximum) of --log-scale colour maps.
+LOG_SCALE_DECADES = 6.0
 LATITUDE_NAMES = ("field_latitude", "latitude", "lat", "XLAT", "XLAT_M")
 LONGITUDE_NAMES = ("field_longitude", "longitude", "lon", "long", "lng", "XLONG", "XLONG_M")
 X_NAMES = ("x", "field_x", "west_east")
@@ -333,6 +335,10 @@ def _coordinate_mesh(
     if lat_var is not None and lon_var is not None:
         lat = _select_1d_or_2d(_variable_array(lat_var), time_index=time_index)
         lon = _select_1d_or_2d(_variable_array(lon_var), time_index=time_index)
+        if not (np.all(np.isfinite(np.asarray(lat, dtype=float))) and np.all(np.isfinite(np.asarray(lon, dtype=float)))):
+            # Un-georeferenced products store fill-valued lat/lon: use x/y.
+            lat_var = lon_var = None
+    if lat_var is not None and lon_var is not None:
         if lat.ndim == lon.ndim == 1:
             if lat.size == shape[0] and lon.size == shape[1]:
                 lon_grid, lat_grid = np.meshgrid(lon, lat)
@@ -595,6 +601,14 @@ def read_emission_points(config_path: str | Path | None, field: MapField, *, inp
         local_from_geo = _nearest_local_from_geographic(field, lat, lon) if lat is not None and lon is not None else None
         x = float(source.get("x", local_from_geo[0] if local_from_geo is not None else 0.0))
         y = float(source.get("y", local_from_geo[1] if local_from_geo is not None else 0.0))
+        if (lat is None or lon is None) and field.geographic and field.local_x is not None and field.local_y is not None:
+            # Local-only source on a geographic map: place it at the nearest
+            # grid cell's longitude/latitude instead of reading metres as degrees.
+            dist2 = (np.asarray(field.local_x, dtype=float) - x) ** 2 + (np.asarray(field.local_y, dtype=float) - y) ** 2
+            if np.isfinite(dist2).any():
+                iy, ix = np.unravel_index(int(np.nanargmin(dist2)), dist2.shape)
+                lon = float(field.x[iy, ix])
+                lat = float(field.y[iy, ix])
         agl = float(source.get("height_agl_m", source.get("stack_height", 0.0)))
         ground_m = _source_ground_asl_m(
             source,
@@ -734,6 +748,9 @@ def read_map_field(
     with Dataset(input_path) as ds:
         variable = _resolve_value_variable(ds, variable_name)
         values_raw = _variable_array(variable)
+        if time_index < 0 and "time" in ds.dimensions:
+            # Negative indexes count from the end, e.g. -1 is the last frame.
+            time_index += len(ds.dimensions["time"])
         values = _select_2d(
             values_raw,
             dimensions=getattr(variable, "dimensions", ()),
@@ -761,6 +778,10 @@ def read_map_field(
         title = f"{Path(input_path).name}: {long_name or variable.name}"
         vectors = _read_vectors(ds, values.shape, time_index=time_index, level_index=level_index)
         time_label = _read_time_label(ds, time_index=time_index)
+        dims = tuple(str(name).lower() for name in getattr(variable, "dimensions", ()) or ())
+        if dims and not any("time" in name for name in dims):
+            # Time-independent fields (e.g. arrival_time(y,x)) carry no valid time.
+            time_label = None
         level_label = _read_level_label(ds, variable, level_index=level_index)
         terrain_m = _read_surface_altitude(ds, values.shape, time_index=time_index)
         return MapField(
@@ -891,6 +912,8 @@ def _add_local_secondary_axes(ax: Any, field: MapField) -> None:
     y_line = _axis_center_line(field.local_y, "y")
     if lon_line is None or x_line is None or lat_line is None or y_line is None:
         return
+    if _add_secondary_metre_axes(ax, lon_line, x_line, lat_line, y_line):
+        return
     if np.ptp(lon_line) > 0.0 and np.ptp(x_line) > 0.0:
         top = _add_overlay_axis(ax, kind="x")
         top.set_xlim(ax.get_xlim())
@@ -907,6 +930,61 @@ def _add_local_secondary_axes(ax: Any, field: MapField) -> None:
             right.set_yticks(y_ticks)
             right.set_yticklabels(y_labels)
         right.set_ylabel("y [m]")
+
+
+def _linear_axis_map(source: np.ndarray, target: np.ndarray) -> tuple[Any, Any] | None:
+    """Return monotone forward/inverse maps between two coordinate lines.
+
+    Piecewise-linear interpolation inside the grid, extended linearly with the
+    end slopes outside it, so Matplotlib secondary axes can place ticks at
+    round local metre values beyond the data extent.
+    """
+    src = np.asarray(source, dtype=float)
+    dst = np.asarray(target, dtype=float)
+    finite = np.isfinite(src) & np.isfinite(dst)
+    src, dst = src[finite], dst[finite]
+    if src.size < 2:
+        return None
+    order = np.argsort(src)
+    src, dst = src[order], dst[order]
+    if np.any(np.diff(src) <= 0.0) or not (np.all(np.diff(dst) > 0.0) or np.all(np.diff(dst) < 0.0)):
+        return None
+
+    def _make(xs: np.ndarray, ys: np.ndarray) -> Any:
+        if xs[0] > xs[-1]:
+            xs, ys = xs[::-1], ys[::-1]
+        lo_slope = (ys[1] - ys[0]) / (xs[1] - xs[0])
+        hi_slope = (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
+
+        def _map(values: Any) -> Any:
+            v = np.asarray(values, dtype=float)
+            out = np.interp(v, xs, ys)
+            out = np.where(v < xs[0], ys[0] + (v - xs[0]) * lo_slope, out)
+            return np.where(v > xs[-1], ys[-1] + (v - xs[-1]) * hi_slope, out)
+
+        return _map
+
+    return _make(src, dst), _make(dst, src)
+
+
+def _add_secondary_metre_axes(ax: Any, lon_line: np.ndarray, x_line: np.ndarray, lat_line: np.ndarray, y_line: np.ndarray) -> bool:
+    """Add top/right local-metre axes managed by the figure layout engine."""
+    if not hasattr(ax, "secondary_xaxis"):
+        return False
+    x_map = _linear_axis_map(lon_line, x_line) if np.ptp(lon_line) > 0.0 and np.ptp(x_line) > 0.0 else None
+    y_map = _linear_axis_map(lat_line, y_line) if np.ptp(lat_line) > 0.0 and np.ptp(y_line) > 0.0 else None
+    if x_map is None and y_map is None:
+        return False
+    try:
+        if x_map is not None:
+            top = ax.secondary_xaxis("top", functions=x_map)
+            top.set_xlabel("x [m]")
+        if y_map is not None:
+            right = ax.secondary_yaxis("right", functions=y_map)
+            right.set_ylabel("y [m]")
+    except Exception:  # pragma: no cover - backend/projection specific
+        return False
+    return True
 
 
 def _download_soest_gshhs(cartopy_config: Any, scale: str, level: int) -> Path:
@@ -933,6 +1011,36 @@ def _download_soest_gshhs(cartopy_config: Any, scale: str, level: int) -> Path:
             with zfh.open(member_name) as source:
                 (target_dir / f"GSHHS_{scale}_L{level}{suffix}").write_bytes(source.read())
     return target
+
+
+def _clipped_geometries(path: str, extent: tuple[float, float, float, float]) -> list[Any]:
+    """Shapefile geometries intersecting the map extent, clipped to it.
+
+    Global Natural Earth/GSHHS layers hold thousands of polygons; reading
+    only records whose bounding box meets the (padded) map extent and
+    clipping them before drawing gives the same picture at a fraction of the
+    read and draw cost.
+    """
+    import cartopy.io.shapereader as shpreader
+    from shapely.geometry import box
+
+    west, east, south, north = extent
+    pad_x = max(0.5, 0.25 * (east - west))
+    pad_y = max(0.5, 0.25 * (north - south))
+    window = (west - pad_x, south - pad_y, east + pad_x, north + pad_y)
+    try:
+        reader = shpreader.Reader(path, bbox=window)
+    except TypeError:  # older cartopy without bbox filtering
+        reader = shpreader.Reader(path)
+    clip = box(*window)
+    out = []
+    for geom in reader.geometries():
+        if geom is None or geom.is_empty or not geom.intersects(clip):
+            continue
+        piece = geom.intersection(clip)
+        if not piece.is_empty:
+            out.append(piece)
+    return out
 
 
 def _add_cartopy_coastlines(
@@ -998,7 +1106,7 @@ def _add_cartopy_coastlines(
             )
             return
         feature = cfeature.ShapelyFeature(
-            shpreader.Reader(path).geometries(),
+            _clipped_geometries(path, extent),
             ccrs.PlateCarree(),
             edgecolor=edgecolor,
             facecolor=facecolor,
@@ -1033,9 +1141,8 @@ def _add_cartopy_coastlines(
                 if not allow_download:
                     raise
                 path = _download_soest_gshhs(cartopy.config, scale_key, level=1)
-            reader = shpreader.Reader(path)
             feature = cfeature.ShapelyFeature(
-                reader.geometries(),
+                _clipped_geometries(str(path), extent),
                 ccrs.PlateCarree(),
                 edgecolor="0.08",
                 facecolor="none",
@@ -1122,7 +1229,11 @@ def plot_map(
             if positive.size == 0:
                 raise ValueError("--log-scale requires at least one positive value")
             color_limits = (float(np.nanmin(positive)), float(np.nanmax(positive)))
-        norm = LogNorm(vmin=color_limits[0], vmax=color_limits[1])
+        # Cap the colour range to LOG_SCALE_DECADES below the maximum so far
+        # plume tails (1e-20 of the peak) do not wash out the readable range.
+        low = max(color_limits[0], color_limits[1] * 10.0 ** (-LOG_SCALE_DECADES))
+        color_limits = (low, max(color_limits[1], low * 10.0))
+        norm = LogNorm(vmin=color_limits[0], vmax=color_limits[1], clip=False)
     transparent_zero = _is_concentration_field(field)
     plot_values = _transparent_zero_values(field)
     plot_cmap: Any = cmap
@@ -1134,6 +1245,10 @@ def plot_map(
     elif color_limits is not None and not log_scale:
         norm = Normalize(vmin=color_limits[0], vmax=color_limits[1])
     plot_cmap = _transparent_zero_cmap(plt, plot_cmap, transparent=transparent_zero)
+    if log_scale and transparent_zero:
+        # Concentrations below the capped log range are left transparent.
+        base_cmap = plt.get_cmap(plot_cmap) if isinstance(plot_cmap, str) else plot_cmap
+        plot_cmap = base_cmap.with_extremes(under=(0.0, 0.0, 0.0, 0.0))
 
     if min(field.values.shape) == 1:
         scatter_kwargs: dict[str, Any] = {
@@ -1316,6 +1431,8 @@ def _animation_color_limits(fields: Sequence[MapField], *, log_scale: bool) -> t
     high = float(np.nanmax(combined))
     if not log_scale and low >= 0.0:
         low = 0.0
+    if log_scale:
+        low = max(low, high * 10.0 ** (-LOG_SCALE_DECADES))
     return _expanded_color_limits(low, high, log_scale=log_scale)
 
 
@@ -1343,6 +1460,13 @@ def _write_gif(frame_paths: Sequence[Path], output_path: str | Path, *, duration
     return out
 
 
+def _render_animation_frame(task: tuple[Any, Path, dict[str, Any]]) -> Path:
+    """Render one animation frame (top-level so worker processes can pickle it)."""
+    field, frame_path, kwargs = task
+    plot_map(field, frame_path, **kwargs)
+    return frame_path
+
+
 def plot_animation(
     input_path: str | Path,
     output_path: str | Path,
@@ -1367,7 +1491,15 @@ def plot_animation(
     loop: int,
     config_path: str | Path | None = None,
     coordinate_format: str = "ddm",
+    jobs: int = 1,
 ) -> Path:
+    """Render every time frame with a fixed colour scale and assemble a GIF.
+
+    Frames are independent, so they are rendered by ``jobs`` worker
+    processes (0 = one per CPU, capped by the frame count; 1 = serial,
+    the library default; the CLI ``--jobs`` defaults to 0).  The
+    frames, and therefore the GIF, do not depend on the number of workers.
+    """
     time_indexes = _animation_time_indexes(input_path, variable_name)
     fields = [
         read_map_field(
@@ -1390,32 +1522,49 @@ def plot_animation(
         )
     if fields and not fields[0].geographic:
         LOGGER.warning("geographic coordinates unavailable; coastlines require latitude/longitude")
+    emission_points = read_emission_points(config_path, fields[0], input_path=input_path) if fields else None
     with tempfile.TemporaryDirectory(prefix="sprtz_plotter_frames_") as tmp:
-        frame_paths: list[Path] = []
+        tasks = []
         for time_index, field in zip(time_indexes, fields):
             frame_path = Path(tmp) / f"frame_{time_index:05d}.png"
-            plot_map(
-                field,
-                frame_path,
-                title=title,
-                dpi=dpi,
-                cmap=cmap,
-                coastline_source=coastline_source,
-                coastline_resolution=coastline_resolution,
-                allow_cartopy_download=allow_cartopy_download,
-                figure_size=figure_size,
-                log_scale=log_scale,
-                vector_overlay=vector_overlay,
-                vector_stride=vector_stride,
-                vector_density=vector_density,
-                vector_scale=vector_scale,
-                color_limits=color_limits,
-                warn_missing_geographic=False,
-                emission_points=read_emission_points(config_path, field, input_path=input_path),
-                coordinate_format=coordinate_format,
+            tasks.append(
+                (
+                    field,
+                    frame_path,
+                    dict(
+                        title=title,
+                        dpi=dpi,
+                        cmap=cmap,
+                        coastline_source=coastline_source,
+                        coastline_resolution=coastline_resolution,
+                        allow_cartopy_download=allow_cartopy_download,
+                        figure_size=figure_size,
+                        log_scale=log_scale,
+                        vector_overlay=vector_overlay,
+                        vector_stride=vector_stride,
+                        vector_density=vector_density,
+                        vector_scale=vector_scale,
+                        color_limits=color_limits,
+                        warn_missing_geographic=False,
+                        emission_points=emission_points,
+                        coordinate_format=coordinate_format,
+                    ),
+                )
             )
-            frame_paths.append(frame_path)
-            LOGGER.info("animation frame %d/%d time_index=%d", len(frame_paths), len(time_indexes), time_index)
+        import os
+
+        workers = jobs if jobs > 0 else (os.cpu_count() or 1)
+        workers = max(1, min(workers, len(tasks)))
+        if workers > 1:
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+
+            # "spawn" keeps workers independent of the parent's GUI/threads state.
+            with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+                frame_paths = list(pool.map(_render_animation_frame, tasks))
+        else:
+            frame_paths = [_render_animation_frame(task) for task in tasks]
+        LOGGER.info("animation: rendered %d frames with %d worker(s)", len(frame_paths), workers)
         return _write_gif(frame_paths, output_path, duration_ms=duration_ms, loop=loop)
 
 
@@ -1429,7 +1578,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("input", help="input NetCDF file produced by a Sprtz module")
     parser.add_argument("-o", "--output", required=True, help="output figure path, e.g. map.png, map.pdf, or map.gif")
     parser.add_argument("-v", "--variable", default=None, help="NetCDF variable to plot; auto-detected by default")
-    parser.add_argument("--time-index", type=int, default=0, help="time index for multidimensional variables")
+    parser.add_argument("--time-index", type=int, default=0, help="time index for multidimensional variables; negative values count from the last frame (-1)")
     parser.add_argument("--level-index", type=int, default=0, help="vertical/level index for 3-D or 4-D fields")
     parser.add_argument("--center-lat", type=float, default=None, help="grid origin latitude for local x/y products")
     parser.add_argument("--center-lon", type=float, default=None, help="grid origin longitude for local x/y products")
@@ -1451,6 +1600,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--animate", action="store_true", help="write an animated GIF using every time frame of the selected variable")
     parser.add_argument("--frame-duration-ms", type=int, default=300, help="animated GIF frame duration in milliseconds")
     parser.add_argument("--gif-loop", type=int, default=0, help="animated GIF loop count; 0 loops forever")
+    parser.add_argument("--jobs", type=int, default=0, help="worker processes for animation frames; 0 uses every CPU, 1 is serial")
     parser.add_argument(
         "--coastline-resolution",
         choices=("10m", "50m", "110m"),
@@ -1560,6 +1710,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 coordinate_format=args.coordinate_format,
                 duration_ms=args.frame_duration_ms,
                 loop=args.gif_loop,
+                jobs=args.jobs,
             )
         else:
             field = read_map_field(

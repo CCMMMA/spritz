@@ -27,17 +27,24 @@ SpritzFire's best MPI decomposition is realization splitting. Each rank owns ind
 `sprtzpp spritzfire --gpu-backend cuda` runs the CA sweep in a CUDA kernel when
 `fire.rng_mode = "parallel"` is set. That mode uses a counter-based random
 hash, recorded in the NetCDF `rng_mode` attribute, which is statistically but
-not bitwise equivalent to the NumPy stream. With the default `numpy` mode the
+not bitwise equivalent to the NumPy stream. The same mode is implemented in
+Python (`sprtzfire`, `sprtz run --backend firefront`), and the Python, C++ CPU
+and CUDA products of `examples/wildfire_scenario_parallel.json` are
+bit-identical (CUDA is compiled with `-fmad=false`). With the default `numpy` mode the
 C++ binary keeps the bit-compatible CPU stream and logs that the GPU sweep was
 skipped.
 
-On a Tesla V100 (401 x 401 cells, 64 realizations, 4 h) the CUDA sweep took
-13.39 s, compared with 13.38 s for 16 OpenMP threads and 90.76 s for one thread.
-All three products were bit-identical. The current kernel is transfer-bound: buffers are
-allocated and the full ensemble state is copied to and from the device at every
-CA step, and the commit and snapshot reductions run on the host. Keeping the
-CA state resident on the device between output intervals, as recommended
-above, is the next optimisation. See `docs/sprtzpp.md` for the full benchmark.
+The CUDA step keeps its device buffers between CA steps, uploads the static
+fuel and slope fields once per run, and sweeps and transfers only the rows of
+the burning bounding box (padded by one cell); the maximum rate of spread over
+realizations is reduced on the device. Only the pending-arrival rows and one
+rate-of-spread plane return to the host, where the commit runs. On an RTX 4080
+SUPER this cut the 401 x 401, 64-realization, 6 h case from 7.9 s to 1.2 s
+with bit-identical output. Measured GPU and CPU timings on the three Linux
+hosts are in `docs/wildfire_performance.md`; for these grid sizes the CA work
+per step is small and a multi-core CPU is as fast as the GPU, which pays off
+only for much larger ensembles or grids.
+See `docs/sprtzpp.md` for the full benchmark.
 
 ## References
 

@@ -132,6 +132,7 @@ See `docs/firefront.md`, `docs/firefront_numerical.md`, `docs/firefront_spotting
 | `docs/migration_notes.md` | Migration notes for compatible workflows. |
 | `docs/usecases.md` | Index of runnable use-case templates. |
 | `docs/sprtzpp.md` | C++17 implementation: build, CLI, MPI/OpenMP/CUDA model, parity gate, benchmarks. |
+| `docs/wildfire_performance.md` | Use cases 06-11 end to end: products, maps and animations, fixes, and SpritzFire Python/C++ serial, OpenMP, MPI and CUDA scaling on four hosts (`tools/sprtz_fire_benchmark.py`). |
 | `docs/performance.md` | Measured Python/C++ performance, parallel scaling on four hosts, bottlenecks, tuning, and how to reproduce (`tools/sprtz_parallel_benchmark.py`). |
 
 ## Recommended Reading Paths

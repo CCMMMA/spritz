@@ -6,7 +6,7 @@ This directory is the top-level documentation corpus for Spritz. It organizes cl
 
 ## Reading Guide
 
-Start with `architecture.md` for system boundaries, `numerical_model.md` for dispersion assumptions, `spritzwrf_spritzmet.md` for meteorological downscaling, `terrain.md` for geospatial preprocessing, and `validation.md` for verification expectations. `sprtzpp.md` documents the C++17 implementation (MPI/OpenMP/CUDA), its compatibility contract with the Python suite and the use-case benchmarks. `performance.md` reports measured performance and parallel scaling of both implementations, with images, schemas, and animations. Operational users should then read `user_manual.md`, `getting_started.md`, and the use-case documentation.
+Start with `architecture.md` for system boundaries, `numerical_model.md` for dispersion assumptions, `spritzwrf_spritzmet.md` for meteorological downscaling, `terrain.md` for geospatial preprocessing, and `validation.md` for verification expectations. `sprtzpp.md` documents the C++17 implementation (MPI/OpenMP/CUDA), its compatibility contract with the Python suite and the use-case benchmarks. `performance.md` reports measured performance and parallel scaling of both implementations, with images, schemas, and animations. `wildfire_performance.md` covers use cases 06-11 (wildfire spread, smoke, FIRMS, GPU and backward attribution) with their products, fixes, and SpritzFire scaling. Operational users should then read `user_manual.md`, `getting_started.md`, and the use-case documentation.
 
 ## References
 

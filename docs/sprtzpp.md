@@ -56,9 +56,10 @@ their products or leaves them to the Python suite:
 Fire runs offer one opt-in extension: `"rng_mode": "parallel"` in the `fire`
 section of the configuration (`fire.rng_mode`, default `"numpy"`). It replaces the single sequential random stream with a
 counter-based hash of (seed, step, realization, cell), so realizations and
-cells can be drawn independently on OpenMP threads or CUDA. Results are then
-statistically, not bitwise, equivalent to the Python `numpy` mode, and the
-mode is recorded in the NetCDF global attribute `rng_mode`. The default `numpy` mode is
+cells can be drawn independently on OpenMP threads or CUDA. The mode is
+implemented in both Python and C++ and is bit-identical between them; it is
+statistically, not bitwise, equivalent to the default `numpy` mode, and it is
+recorded in the NetCDF global attribute `rng_mode`. The default `numpy` mode is
 bit-compatible with Python.
 
 ## Build and Install
@@ -122,6 +123,23 @@ cmake --install build/sprtzpp --prefix "$HOME/.local"
 
 The configure step ends with a one-line summary of the enabled features, for
 example `sprtzpp 0.4.4: NetCDF=ON MPI=ON OpenMP=ON CUDA=OFF prefix=...`.
+
+CUDA with conda (or Spack) toolchains. The CUDA toolkit library directory is
+passed to the final link explicitly, so the static device runtime
+(`cudadevrt`, `cudart_static`) is found even when the host linker uses its own
+sysroot. `nvcc` accepts only host compilers up to a given GCC version (GCC 14
+for CUDA 12.8); when the environment compiler is newer, configure the whole
+build with a supported toolchain, for example a conda GCC 14:
+
+```bash
+CC=$GCC14/bin/x86_64-conda-linux-gnu-gcc CXX=$GCC14/bin/x86_64-conda-linux-gnu-g++ \
+  cmake -S src/sprtzpp -B build/sprtzpp_cuda -DCMAKE_BUILD_TYPE=Release \
+  -DSPRTZPP_ENABLE_CUDA=ON -DSPRTZPP_CUDA_ARCHITECTURES=70 \
+  -DCMAKE_CUDA_HOST_COMPILER=$GCC14/bin/x86_64-conda-linux-gnu-g++
+```
+
+Do not mix a system GCC 8 CUDA host compiler with a newer C++ compiler: the
+old `libstdc++` on the CUDA implicit link path lacks `std::filesystem`.
 
 ### Installed layout
 
@@ -317,26 +335,22 @@ Reading the tables:
   both implementations by design (see I/O above).
 - With the default `fire.rng_mode = "numpy"`, the CUDA variant of use case 06f
   logs that the CA kernel requires `rng_mode = "parallel"` and runs the
-  bit-compatible CPU stream; its extra 0.1 s is CUDA context creation.
+  bit-compatible CPU stream; its extra 0.1 s is CUDA context creation. The
+  parity script now runs use case 09 with `examples/wildfire_scenario_parallel.json`,
+  so its CUDA variant exercises the kernel.
 
 #### SpritzFire GPU benchmark
 
-A larger fire ensemble (401 x 401 cells, 64 realizations, 4 h,
-`fire.rng_mode = "parallel"`) was run on the V100 node:
-
-| Variant | Wall clock (s) | Speed-up |
-| --- | ---: | ---: |
-| C++ OpenMP, 1 thread | 90.76 | 1.0x |
-| C++ OpenMP, 16 threads | 13.38 | 6.8x |
-| C++ CUDA | 13.39 | 6.8x |
-
-The three products are bit-identical. The CUDA kernel is not faster than 16
-OpenMP threads because `fire_ca_step` is transfer-bound: each CA step allocates
-device buffers, uploads the static fields and the full
-realizations x ny x nx `burning`/`pending` state, and downloads the state again.
-The commit/intensity update and the snapshot probabilities then run on the host.
-A device-resident CA state kept across steps is the
-planned optimisation; until then prefer OpenMP for SpritzFire on CPU nodes.
+An earlier version of the CUDA CA step allocated device buffers and copied the
+whole realizations x ny x nx state at every step, so on a V100 it was no
+faster than 16 OpenMP threads (13.4 s for 401 x 401 cells, 64 realizations,
+4 h). The step now keeps persistent device buffers, uploads the static fields
+once and transfers only the rows of the burning bounding box; the CPU path
+gained the same active-window and front-only restrictions. Current Python,
+C++ OpenMP, MPI and CUDA timings on macOS, rainbow (RTX 4080 SUPER), sunbow
+(RTX PRO 6000 Blackwell) and the E4 V100 node are in
+`docs/wildfire_performance.md`; all GPU products are bit-identical to the
+Python `parallel`-mode product.
 
 #### Difference maps and products
 
@@ -381,8 +395,9 @@ C++ products rendered with the unchanged Python `tools/plotter.py`:
 
 - Parity is defined against the Python suite of the same version
   (`pyproject.toml` is the single version source, also used by CMake).
-- `parallel` fire RNG mode is an extension. It is not bit-compatible with
-  Python and is documented as statistically equivalent only.
+- `parallel` fire RNG mode is an opt-in extension implemented in both
+  languages (bit-identical between them). It is statistically, not bitwise,
+  equivalent to the default `numpy` mode.
 - GeoTIFF terrain reading, downloads, backward attribution, satellite
   evaluation and binary legacy exports are Python-only (see above).
 - CUDA kernels are compiled with `-fmad=false` to keep bit-reproducibility

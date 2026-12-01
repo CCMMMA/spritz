@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 
 from sprtz.config import load_config
-from sprtz.models.firefront import demo_firefront_from_config
+from sprtz.models.firefront import demo_firefront_from_config, fire_grid_info, fire_time_origin
 from sprtz.models.firefront_io import write_csv, write_geojson, write_netcdf
 
 LOGGER = logging.getLogger(__name__)
@@ -104,34 +104,82 @@ def run_mpi(config_path: str, output_dir: str, config_override=None, interchange
     front = demo_firefront_from_config(local_config)
     # Step 2: the same configured wind as the serial workflow.
     ws, wd = default_fire_wind(config)
+    # Step 3: each rank ships only the bounding box of its burning cells.
+    # Burning is monotone, so the final box covers every snapshot; outside it
+    # burning and snapshot probabilities are zero and arrivals are infinite.
     if local_n:
         result = front.run(ws, wd)
+        window = front._active_window(0)
+        r0, r1, c0, c1 = window if window is not None else (0, 0, 0, 0)
         snapshots = [
-            {"t": s["t"], "fire_probability": s["fire_probability"], "intensity": s["intensity"] if rank == 0 else None}
+            {
+                "t": s["t"],
+                "fire_probability": np.asarray(s["fire_probability"])[r0:r1, c0:c1].copy(),
+                "intensity": s["intensity"] if rank == 0 else None,
+            }
             for s in result["snapshots"]
         ]
-        payload = (local_n, front.burning[:local_n].copy(), front.arrived[:local_n].copy(), result["intensity"] if rank == 0 else None, snapshots)
+        payload = (
+            local_n,
+            (r0, r1, c0, c1),
+            front.burning[:local_n, r0:r1, c0:c1].copy(),
+            front.arrived[:local_n, r0:r1, c0:c1].copy(),
+            result["intensity"] if rank == 0 else None,
+            snapshots,
+        )
     else:
-        payload = (0, None, None, None, [])
+        payload = (0, None, None, None, None, [])
     gathered = comm.gather(payload, root=0)
     out = Path(output_dir)
     fire_path = out / ("firefront.nc" if interchange == "netcdf" else "firefront.json")
     paths = {"firefront": str(fire_path), "fire_perimeter": str(out / "fire_perimeter.geojson"), "backend": "firefront", "parallel": "mpi"}
     if rank != 0:
         return paths
-    # Step 3: ensemble statistics on rank 0 over all realizations in rank order.
-    burn = np.concatenate([item[1] for item in gathered if item[0] > 0], axis=0)
-    arr = np.concatenate([item[2] for item in gathered if item[0] > 0], axis=0)
+    # Step 4: ensemble statistics on rank 0 over all realizations in rank
+    # order, evaluated on the union of the rank windows (per-cell reductions,
+    # so the values equal those of the full-grid arrays).
+    ny, nx = config.grid.ny, config.grid.nx
+    parts = [item for item in gathered if item[0] > 0]
+    boxes = [item[1] for item in parts if item[1][1] > item[1][0] and item[1][3] > item[1][2]]
+    fire_probability = np.zeros((ny, nx), dtype=np.float32)
+    arrival_time = np.full((ny, nx), np.nan, dtype=np.float32)
+    snapshot_parts = []
+    if boxes:
+        u0, u1 = min(b[0] for b in boxes), max(b[1] for b in boxes)
+        v0, v1 = min(b[2] for b in boxes), max(b[3] for b in boxes)
+        burn = np.zeros((total, u1 - u0, v1 - v0), dtype=bool)
+        arr = np.full((total, u1 - u0, v1 - v0), np.inf, dtype=np.float32)
+        offset = 0
+        for n, (r0, r1, c0, c1), b, a, _, snaps in parts:
+            sl = (slice(offset, offset + n), slice(r0 - u0, r1 - u0), slice(c0 - v0, c1 - v0))
+            burn[sl] = b
+            arr[sl] = a
+            local = []
+            for snap in snaps:
+                prob = np.zeros((u1 - u0, v1 - v0), dtype=np.float32)
+                prob[sl[1], sl[2]] = snap["fire_probability"]
+                local.append({"t": snap["t"], "fire_probability": prob, "intensity": snap["intensity"]})
+            snapshot_parts.append((n, local))
+            offset += n
+        fire_probability[u0:u1, v0:v1] = burn.mean(axis=0).astype(np.float32)
+        arrival_time[u0:u1, v0:v1] = mean_arrival_time(arr)
+        snapshots = combine_snapshots(snapshot_parts, total)
+        for snap in snapshots:
+            full = np.zeros((ny, nx), dtype=np.float32)
+            full[u0:u1, v0:v1] = snap["fire_probability"]
+            snap["fire_probability"] = full
+    else:
+        snapshots = combine_snapshots([(n, [{**s, "fire_probability": np.zeros((ny, nx), np.float32)} for s in snaps]) for n, _, _, _, _, snaps in parts], total)
     result = {
         "component": "firefront",
-        "fire_probability": burn.mean(axis=0).astype(np.float32),
-        "arrival_time": mean_arrival_time(arr),
-        "intensity": np.asarray(gathered[0][3], dtype=np.float32),
-        "snapshots": combine_snapshots([(item[0], item[4]) for item in gathered], total),
+        "fire_probability": fire_probability,
+        "arrival_time": arrival_time,
+        "intensity": np.asarray(gathered[0][4], dtype=np.float32),
+        "snapshots": snapshots,
     }
     out.mkdir(parents=True, exist_ok=True)
     if interchange == "netcdf":
-        write_netcdf(fire_path, result, {"dx": config.grid.dx, "dy": config.grid.dy}, config.fire, "simulation start")
+        write_netcdf(fire_path, result, fire_grid_info(config), config.fire, fire_time_origin(config))
     else:
         from sprtz.io.jsonio import write_json
         from sprtz.workflow import _jsonable

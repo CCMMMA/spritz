@@ -116,6 +116,13 @@ macro(sprtzpp_use_cuda target)
     # Bit-reproducibility with the CPU path: no fused multiply-add.
     target_compile_options(sprtzpp_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-fmad=false --expt-relaxed-constexpr>)
     target_link_libraries(sprtzpp_cuda PUBLIC CUDA::cudart)
+    # The CUDA device runtime archives (cudadevrt, cudart_static) are added by
+    # name on the final C++ link. Host toolchains with their own sysroot
+    # (conda, Spack) do not search the toolkit directory, and CMake drops it
+    # from -L when it is an implicit CUDA directory, so pass it as an option.
+    if(CUDAToolkit_LIBRARY_DIR)
+      target_link_options(sprtzpp_cuda INTERFACE "$<BUILD_INTERFACE:-L${CUDAToolkit_LIBRARY_DIR}>")
+    endif()
     target_link_libraries(${target} PUBLIC sprtzpp_cuda)
     target_compile_definitions(${target} PUBLIC SPRTZPP_HAVE_CUDA=1)
     set(SPRTZPP_WITH_CUDA ON)

@@ -219,8 +219,27 @@ For map animations, the plotter evaluates the selected variable over all
 animation frames before rendering and fixes one color scale for the whole GIF.
 For nonnegative linear fields, the lower bound is pinned at zero and the upper
 bound is the simulation-wide maximum. With `--log-scale`, the bounds come from
-the simulation-wide positive minimum and maximum. Use `--gif-loop 0` to loop
-forever, or a positive integer for a finite loop count.
+the simulation-wide positive minimum and maximum, capped at six decades below
+the maximum (`LOG_SCALE_DECADES`); concentrations below the cap are drawn
+transparent so faint plume tails do not wash out the readable range. Use
+`--gif-loop 0` to loop forever, or a positive integer for a finite loop count.
+
+Map frames are rendered in parallel worker processes: `--jobs N` uses `N`
+processes and the default `--jobs 0` uses one per CPU (at most the number of
+frames). Frames are assembled in time order, so the GIF is identical to a
+serial render; a 25-frame 300 dpi fire animation drops from about 45 s to 7 s
+on a 16-core laptop.
+
+Negative `--time-index` values count from the end, so `--time-index -1` maps
+the final frame (for example the final fire probability).
+
+On geographic maps with local projected coordinates the plotter adds top and
+right secondary axes in metres (`x [m]`, `y [m]`) managed by the layout
+engine, so they never overlap the title or colour bar. Coastlines are read only
+for the map extent (bounding-box filtered and clipped), which makes
+high-resolution GSHHS rendering about 2.5 times faster with identical pixels.
+Emission points configured only in local `x`/`y` metres are placed at the
+corresponding grid-cell longitude and latitude.
 
 `tools/plotter.py profile` can render a simulation-long animated GIF from every
 vertical-profile time frame:

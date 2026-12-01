@@ -57,29 +57,56 @@ sprtz-terrain fetch \
   --landuse data/landcover/lc100_fire_area.tif \
   --landuse-mapping copernicus-lc100 \
   --cache-dir output/terrain-cache \
-  --output output_fire/geo.nc
+  --output data/06_wildfire_fire_spread/demo/geo.nc
 ```
+
+## Run the demo
+
+The demo scripts default to `examples/wildfire_scenario.json` and write under `data/06_wildfire_fire_spread/demo/`
+(override with `--config` and `--output-dir`):
 
 ```bash
-sprtzfire --config examples/wildfire_minimal.json --output-dir output_fire --interchange netcdf
+python usecases/06_wildfire_fire_spread/demo/step_01_run_fire_spread.py
 ```
 
-## Plot the final NetCDF map
+Equivalent public CLI command:
 
 ```bash
-python tools/plotter.py output_fire/firefront.nc \
-  --variable fire_probability \
-  --output output_fire/firefront_map.png
+sprtzfire --config examples/wildfire_scenario.json --output-dir data/06_wildfire_fire_spread/demo --interchange netcdf
 ```
 
-When a matching terrain/GEO NetCDF is available, render the probability surface
-over DEM-shaped, terrain-colored ground:
+The C++ implementation produces the same files (bit-identical seeded fire
+products; see `docs/sprtzpp.md`):
 
 ```bash
-python tools/plotter.py render3d output_fire/firefront.nc \
-  --variable fire_probability \
-  --terrain output_fire/geo.nc \
-  --mode surface \
-  --ground-color terrain \
-  --output output_fire/firefront_3d.png
+build/sprtzpp/sprtzpp run examples/wildfire_scenario.json --output-dir data/06_wildfire_fire_spread/cpp
 ```
+
+The complete scripts-only procedure, including all figures and animations, is
+`usecases/06_wildfire_fire_spread/pipeline/pipeline.sh`.
+
+## Results
+
+Two ignitions are scheduled: one at 40.803 N, 14.402 E at 12:00 UTC (the run start) and one at grid cell (row 70, col 95) at 13:30 UTC. A south-westerly 8 m/s wind drives both fronts north-east over 6 h; 32 realizations give the fire-arrival probability.
+
+| uc06f fire probability final | uc06f fire arrival time |
+| --- | --- |
+| ![uc06f_fire_probability_final.png](../../../docs/assets/uc06plus/uc06f_fire_probability_final.png) | ![uc06f_fire_arrival_time.png](../../../docs/assets/uc06plus/uc06f_fire_arrival_time.png) |
+
+![animation](../../../docs/assets/animations/uc06f_fire_probability.gif)
+
+## Plot the NetCDF products
+
+```bash
+python tools/plotter.py data/06_wildfire_fire_spread/demo/firefront.nc \
+  --variable fire_probability --time-index -1 --no-vectors \
+  --output data/06_wildfire_fire_spread/demo/fire_probability_map.png
+```
+
+Use `--animate --output ....gif` for a simulation-long animation (frames are
+rendered in parallel, `--jobs 0` uses every CPU). When a matching terrain/GEO
+NetCDF is available, `tools/plotter.py render3d ... --terrain data/06_wildfire_fire_spread/demo/geo.nc`
+renders the field over the terrain surface.
+
+See `docs/wildfire_performance.md` for timings of this use case on macOS and
+the three Linux test hosts.

@@ -57,29 +57,56 @@ sprtz-terrain fetch \
   --landuse data/landcover/lc100_gpu_fire_area.tif \
   --landuse-mapping copernicus-lc100 \
   --cache-dir output/terrain-cache \
-  --output output_fire_gpu/geo.nc
+  --output data/09_gpu_accelerated_spread/demo/geo.nc
 ```
+
+## Run the demo
+
+The demo scripts default to `examples/wildfire_scenario_parallel.json` and write under `data/09_gpu_accelerated_spread/demo/`
+(override with `--config` and `--output-dir`):
 
 ```bash
-sprtzfire --config examples/wildfire_minimal.json --output-dir output_fire_gpu --interchange netcdf
+python usecases/09_gpu_accelerated_spread/demo/step_01_run_gpu_spread.py --gpu-backend auto
 ```
 
-## Plot the final NetCDF map
+Equivalent public CLI command:
 
 ```bash
-python tools/plotter.py output_fire_gpu/firefront.nc \
-  --variable fire_probability \
-  --output output_fire_gpu/firefront_map.png
+sprtzfire --config examples/wildfire_scenario_parallel.json --output-dir data/09_gpu_accelerated_spread/demo --interchange netcdf --gpu-backend auto
 ```
 
-Use the 3-D renderer to inspect the accelerated fire surface against DEM shape
-and terrain colors:
+The C++ implementation produces the same files (bit-identical seeded fire
+products; see `docs/sprtzpp.md`):
 
 ```bash
-python tools/plotter.py render3d output_fire_gpu/firefront.nc \
-  --variable fire_probability \
-  --terrain output_fire_gpu/geo.nc \
-  --mode surface \
-  --ground-color terrain \
-  --output output_fire_gpu/firefront_3d.png
+build/sprtzpp/sprtzpp run examples/wildfire_scenario_parallel.json --output-dir data/09_gpu_accelerated_spread/cpp
 ```
+
+The complete scripts-only procedure, including all figures and animations, is
+`usecases/09_gpu_accelerated_spread/pipeline/pipeline.sh`.
+
+## Results
+
+The scenario uses `fire.rng_mode = "parallel"` and RandomFront spotting. The counter-based random stream is independent of evaluation order, so the same product is obtained by Python, C++ OpenMP and the C++ CUDA kernel (`sprtzpp run ... --gpu-backend cuda`); `auto` falls back to NumPy when no GPU is available.
+
+| uc09 fire probability final |
+| --- |
+| ![uc09_fire_probability_final.png](../../../docs/assets/uc06plus/uc09_fire_probability_final.png) |
+
+![animation](../../../docs/assets/animations/uc09_fire_probability.gif)
+
+## Plot the NetCDF products
+
+```bash
+python tools/plotter.py data/09_gpu_accelerated_spread/demo/firefront.nc \
+  --variable fire_probability --time-index -1 --no-vectors \
+  --output data/09_gpu_accelerated_spread/demo/fire_probability_map.png
+```
+
+Use `--animate --output ....gif` for a simulation-long animation (frames are
+rendered in parallel, `--jobs 0` uses every CPU). When a matching terrain/GEO
+NetCDF is available, `tools/plotter.py render3d ... --terrain data/09_gpu_accelerated_spread/demo/geo.nc`
+renders the field over the terrain surface.
+
+See `docs/wildfire_performance.md` for timings of this use case on macOS and
+the three Linux test hosts.

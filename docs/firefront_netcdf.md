@@ -6,6 +6,15 @@ This document defines the NetCDF-CF representation of SpritzFire outputs. It foc
 
 `firefront.nc` follows a compact CF-1.8 layout with `time`, `x`, `y`, optional `lat`/`lon`, `fire_probability(time,y,x)`, `arrival_time(y,x)`, and `intensity(time,y,x)`.
 
+`time` carries `units = "seconds since YYYY-MM-DD HH:MM:SS UTC"` from the
+earliest configured ignition time, `calendar =
+"standard"` and `axis = "T"`. When no datetime is configured the units are
+`seconds since 1970-01-01 00:00:00 UTC` and a `comment` states that offsets are
+relative to the simulation start. `x`/`y` are float32 projected coordinates in
+metres built from `grid.x0/y0/dx/dy`, ascending northward. Opt-in random
+modes are recorded in the global attribute `rng_mode`. Files are written to a
+temporary name and renamed atomically.
+
 When `netCDF4` is not installed, Sprtz writes a JSON fallback with the same logical fields.
 
 ## References

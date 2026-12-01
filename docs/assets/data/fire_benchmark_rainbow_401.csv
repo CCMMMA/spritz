@@ -1,0 +1,14 @@
+host,implementation,variant,rng_mode,threads,ranks,seconds,speedup,parity,max_abs_diff
+rainbow,python,serial,numpy,1,1,1.2002,1.000,n/a,nan
+rainbow,python,serial-parallel-rng,parallel,1,1,1.2370,0.970,n/a,nan
+rainbow,python,mpi4,numpy,1,4,1.2658,0.948,n/a,nan
+rainbow,cpp,serial,numpy,1,1,0.8760,1.370,ok,0.0
+rainbow,cpp,openmp16,numpy,16,1,0.6736,1.782,ok,0.0
+rainbow,cpp,parallel-rng-omp1,parallel,1,1,0.9649,1.244,ok,0.0
+rainbow,cpp,parallel-rng-omp2,parallel,2,1,0.8072,1.487,ok,0.0
+rainbow,cpp,parallel-rng-omp4,parallel,4,1,0.7268,1.651,ok,0.0
+rainbow,cpp,parallel-rng-omp8,parallel,8,1,0.6943,1.729,ok,0.0
+rainbow,cpp,parallel-rng-omp16,parallel,16,1,0.6849,1.752,ok,0.0
+rainbow,cpp,mpi4,numpy,1,4,0.8473,1.416,ok,0.0
+rainbow,cpp,mpi4x4-parallel-rng,parallel,4,4,0.8321,1.442,n/a,nan
+rainbow,cpp,cuda,parallel,1,1,1.0611,1.131,ok,0.0

@@ -1,0 +1,13 @@
+host,implementation,variant,rng_mode,threads,ranks,seconds,speedup,parity,max_abs_diff
+macOS-M4Max,python,serial,numpy,1,1,9.3516,1.000,n/a,nan
+macOS-M4Max,python,serial-parallel-rng,parallel,1,1,11.1246,0.841,n/a,nan
+macOS-M4Max,python,mpi8,numpy,1,8,3.3433,2.797,n/a,nan
+macOS-M4Max,cpp,serial,numpy,1,1,3.1750,2.945,ok,9.5367431640625e-07
+macOS-M4Max,cpp,openmp16,numpy,16,1,1.5123,6.184,ok,9.5367431640625e-07
+macOS-M4Max,cpp,parallel-rng-omp1,parallel,1,1,3.3108,2.825,ok,9.5367431640625e-07
+macOS-M4Max,cpp,parallel-rng-omp2,parallel,2,1,2.1966,4.257,ok,9.5367431640625e-07
+macOS-M4Max,cpp,parallel-rng-omp4,parallel,4,1,1.6840,5.553,ok,9.5367431640625e-07
+macOS-M4Max,cpp,parallel-rng-omp8,parallel,8,1,1.4546,6.429,ok,9.5367431640625e-07
+macOS-M4Max,cpp,parallel-rng-omp16,parallel,16,1,1.4589,6.410,ok,9.5367431640625e-07
+macOS-M4Max,cpp,mpi8,numpy,1,8,1.3833,6.760,ok,9.5367431640625e-07
+macOS-M4Max,cpp,mpi8x2-parallel-rng,parallel,2,8,1.3141,7.116,n/a,nan

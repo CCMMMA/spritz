@@ -243,9 +243,10 @@ uc06a() {
   uc_config uc06a "${d}/config.json" > "${d}/config.log" 2>&1 || { log "uc06a config generation failed"; return; }
   run_case uc06a "${d}/config.json" --backend gaussian --output-interval 3600
 }
-uc06f() { FIRE_CASE=1 run_case uc06f examples/wildfire_minimal.json --backend firefront; }
-uc07() { FIRE_CASE=1 run_case uc07 examples/wildfire_minimal.json --backend fire+puff; }
-uc09() { FIRE_CASE=1 run_case uc09 examples/wildfire_mpi.json --backend firefront; }
+# UC06f/UC07/UC09/UC11 use the same configurations as their pipelines.
+uc06f() { FIRE_CASE=1 run_case uc06f examples/wildfire_scenario.json --backend firefront; }
+uc07() { FIRE_CASE=1 run_case uc07 examples/wildfire_scenario.json --backend fire+puff; }
+uc09() { FIRE_CASE=1 run_case uc09 examples/wildfire_scenario_parallel.json --backend firefront; }
 uc10() {
   # Backward attribution stays Python-only; the forward SpritzMet product is compared.
   local d="${RESULTS}/uc10"
@@ -254,7 +255,7 @@ uc10() {
   timed uc10 cpp spritzmet "${d}/cpp.log" "${BIN}" spritzmet --config examples/backward_plume.json --output "${d}/cpp_meteo.nc" --format netcdf
   compare uc10 "${d}/py_meteo.nc" "${d}/cpp_meteo.nc"
 }
-uc11() { FIRE_CASE=1 run_case uc11 examples/wildfire_minimal.json --backend firefront; }
+uc11() { FIRE_CASE=1 run_case uc11 examples/backward_firefront.json --backend firefront; }
 
 log "results: ${RESULTS}; sprtzpp=${BIN}; threads=${THREADS}; ranks=${RANKS}; gpu=${GPU:-none}"
 for uc in ${UCS}; do

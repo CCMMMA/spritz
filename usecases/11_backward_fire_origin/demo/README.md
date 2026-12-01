@@ -56,35 +56,57 @@ sprtz-terrain fetch \
   --landuse data/landcover/lc100_backward_fire_area.tif \
   --landuse-mapping copernicus-lc100 \
   --cache-dir output/terrain-cache \
-  --output output_backward_fire/geo.nc
+  --output data/11_backward_fire_origin/demo/geo.nc
 ```
+
+## Run the demo
+
+The demo scripts default to `examples/backward_firefront.json` and write under `data/11_backward_fire_origin/demo/`
+(override with `--config` and `--output-dir`):
 
 ```bash
 python usecases/11_backward_fire_origin/demo/step_01_estimate_ignition.py
 ```
 
-## Plot the final NetCDF map
-
-The step script writes a NetCDF sidecar and calls `tools/plotter.py`. To
-regenerate the final ignition-likelihood map explicitly, run:
+Equivalent public CLI command:
 
 ```bash
-python tools/plotter.py output_backward_fire/ignition_likelihood.nc \
-  --variable ignition_likelihood \
-  --output output_backward_fire/ignition_likelihood_map.png
+sprtz-backward --config examples/backward_firefront.json --model firefront --output data/11_backward_fire_origin/demo/ignition_likelihood.nc --format netcdf
 ```
 
-With a matching terrain/GEO NetCDF, render the ignition-likelihood surface over
-DEM-shaped, terrain-colored ground:
+Backward attribution is Python-only (see `docs/sprtzpp.md`); the C++
+implementation reproduces the forward fire context bit-identically:
 
 ```bash
-python tools/plotter.py render3d output_backward_fire/ignition_likelihood.nc \
-  --variable ignition_likelihood \
-  --terrain output_backward_fire/geo.nc \
-  --mode surface \
-  --ground-color terrain \
-  --output output_backward_fire/ignition_likelihood_3d.png
+build/sprtzpp/sprtzpp run examples/backward_firefront.json --backend firefront --output-dir data/11_backward_fire_origin/cpp
 ```
+
+The complete scripts-only procedure, including all figures and animations, is
+`usecases/11_backward_fire_origin/pipeline/pipeline.sh`.
+
+## Results
+
+Observed burned points at (row 15, col 20) and (row 16, col 21) with an eastward wind (`default_fire_wind_dir_rad = pi/2`, blowing to the east) produce a likelihood that extends upwind, to the west, of the observations.
+
+| uc11 ignition likelihood map |
+| --- |
+| ![uc11_ignition_likelihood_map.png](../../../docs/assets/uc06plus/uc11_ignition_likelihood_map.png) |
+
+## Plot the NetCDF products
+
+```bash
+python tools/plotter.py data/11_backward_fire_origin/demo/ignition_likelihood.nc \
+  --variable ignition_likelihood --time-index -1 --no-vectors \
+  --output data/11_backward_fire_origin/demo/ignition_likelihood_map.png
+```
+
+Use `--animate --output ....gif` for a simulation-long animation (frames are
+rendered in parallel, `--jobs 0` uses every CPU). When a matching terrain/GEO
+NetCDF is available, `tools/plotter.py render3d ... --terrain data/11_backward_fire_origin/demo/geo.nc`
+renders the field over the terrain surface.
+
+See `docs/wildfire_performance.md` for timings of this use case on macOS and
+the three Linux test hosts.
 
 SLURM sketch:
 

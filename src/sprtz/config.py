@@ -346,6 +346,7 @@ class FireConfig:
     seed: int = 42
     numba: bool = False
     parallel: str = "auto"
+    rng_mode: str = "numpy"
     firms: FIRMSConfig = field(default_factory=FIRMSConfig)
     buoyancy: BuoyancyConfig = field(default_factory=BuoyancyConfig)
     gpu: GPUConfig = field(default_factory=GPUConfig)
@@ -361,6 +362,8 @@ class FireConfig:
             raise ConfigurationError("fire durations must be positive")
         if self.parallel not in {"auto", "mpi", "serial"}:
             raise ConfigurationError("fire.parallel must be auto, mpi, or serial")
+        if self.rng_mode not in {"numpy", "parallel"}:
+            raise ConfigurationError("fire.rng_mode must be numpy or parallel")
 
 
 @dataclass(frozen=True)

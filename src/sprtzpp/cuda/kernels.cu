@@ -25,7 +25,16 @@ template <typename T>
 struct DeviceBuffer {
   T* ptr = nullptr;
   std::size_t n = 0;
+  DeviceBuffer() = default;
+  DeviceBuffer(const DeviceBuffer&) = delete;
+  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+  void reset() {
+    if (ptr) cudaFree(ptr);
+    ptr = nullptr;
+    n = 0;
+  }
   bool alloc(std::size_t count) {
+    reset();
     n = count;
     return count == 0 || ok(cudaMalloc(&ptr, count * sizeof(T)));
   }
@@ -94,7 +103,8 @@ __constant__ double c_pnom[49] = {0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00
                                   0.00, 0.40, 0.55, 0.45, 0.60, 0.35, 0.25, 0.00, 0.35, 0.45, 0.50, 0.50, 0.30, 0.20,
                                   0.00, 0.55, 0.65, 0.55, 0.75, 0.45, 0.35, 0.00, 0.25, 0.30, 0.25, 0.35, 0.20, 0.15,
                                   0.00, 0.15, 0.20, 0.15, 0.25, 0.12, 0.10};
-__constant__ int c_dr[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
+// Row index increases northward, as in the host CA (neighbour k at bearing k * 45 deg).
+__constant__ int c_dr[8] = {1, 1, 0, -1, -1, -1, 0, 1};
 __constant__ int c_dc[8] = {0, 1, 1, 1, 0, -1, -1, -1};
 
 __device__ unsigned long long mix64(unsigned long long z) {
@@ -113,10 +123,12 @@ __device__ double fire_factor(double base_or_ros, double bearing, double wd, dou
 }
 
 __global__ void fire_kernel(FireStepArgs a, float* ros_real) {
+  // One thread per (realization, target cell) of the active rows.
   long q = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
   long plane = static_cast<long>(a.ny) * a.nx;
-  if (q >= plane * a.realizations) return;
-  long real = q / plane, tgt = q % plane, off = real * plane;
+  long wplane = static_cast<long>(a.row1 - a.row0) * a.nx;
+  if (q >= wplane * a.realizations) return;
+  long real = q / wplane, tgt = static_cast<long>(a.row0) * a.nx + q % wplane, off = real * plane;
   float limit = static_cast<float>(a.t + a.dt);
   ros_real[q] = 0.0f;
   if (a.burning[off + tgt] || a.pending[off + tgt] <= limit) return;
@@ -127,7 +139,8 @@ __global__ void fire_kernel(FireStepArgs a, float* ros_real) {
   float best = 0.0f, pend = a.pending[off + tgt];
   for (int k = 0; k < 8; ++k) {
     int r = nr - c_dr[k], c = nc - c_dc[k];
-    if (r < 0 || r >= a.ny || c < 0 || c >= a.nx) continue;
+    // Rows outside the active window hold no burning cell (and may be stale on the device).
+    if (r < a.row0 || r >= a.row1 || c < 0 || c >= a.nx) continue;
     long src = static_cast<long>(r) * a.nx + c;
     if (!a.burning[off + src]) continue;
     double bearing = k * (PI / 4);
@@ -147,6 +160,18 @@ __global__ void fire_kernel(FireStepArgs a, float* ros_real) {
   }
   a.pending[off + tgt] = pend;
   ros_real[q] = best;
+}
+
+// Maximum rate of spread over realizations (order-free, so bit-identical).
+__global__ void fire_ros_max_kernel(const float* ros_real, long wplane, int realizations, float* ros_window) {
+  long cell = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (cell >= wplane) return;
+  float best = 0.0f;
+  for (int r = 0; r < realizations; ++r) {
+    float v = ros_real[static_cast<long>(r) * wplane + cell];
+    best = best > v ? best : v;
+  }
+  ros_window[cell] = best;
 }
 
 int blocks_for(long n, int threads) { return static_cast<int>((n + threads - 1) / threads); }
@@ -201,32 +226,82 @@ bool idw_apply(const double* src, std::size_t n_src, const std::int64_t* nearest
   return dout.download(out);
 }
 
+namespace {
+// Device state reused across CA steps (allocation and the static fields cost
+// far more than one sweep). Intentionally leaked: freeing during static
+// destruction can run after the CUDA runtime has shut down.
+struct FireDeviceState {
+  std::size_t plane = 0, total = 0;
+  const void* fuel_src = nullptr;
+  const void* slope_src = nullptr;
+  DeviceBuffer<std::int8_t> fuel;
+  DeviceBuffer<float> slope, ws, wd, mst, pend, ros_real, ros_window;
+  DeviceBuffer<std::uint8_t> burn;
+  bool reserve(std::size_t p, std::size_t t) {
+    if (p == plane && t == total && (p == 0 || fuel.ptr != nullptr)) return true;
+    // alloc() releases any previous buffer; force a fresh upload of the static fields.
+    fuel_src = slope_src = nullptr;
+    plane = p;
+    total = t;
+    if (fuel.alloc(p) && slope.alloc(p * 8) && ws.alloc(p) && wd.alloc(p) && mst.alloc(p) && pend.alloc(t) && ros_real.alloc(t) &&
+        ros_window.alloc(p) && burn.alloc(t))
+      return true;
+    plane = total = 0;  // incomplete: retry the allocation on the next call
+    fuel.reset();
+    return false;
+  }
+};
+FireDeviceState* fire_state() {
+  static FireDeviceState* state = new FireDeviceState();
+  return state;
+}
+
+// Copy rows [row0, row1) of every realization plane between host and device.
+template <typename T>
+bool copy_rows(T* dst, const T* src, std::size_t plane, std::size_t row_offset, std::size_t row_elems, int realizations, cudaMemcpyKind kind) {
+  if (row_elems == 0 || realizations == 0) return true;
+  return ok(cudaMemcpy2D(dst + row_offset, plane * sizeof(T), src + row_offset, plane * sizeof(T), row_elems * sizeof(T),
+                         static_cast<std::size_t>(realizations), kind));
+}
+}  // namespace
+
 bool fire_ca_step(const FireStepArgs& a) {
   const std::size_t plane = static_cast<std::size_t>(a.ny) * a.nx, total = plane * a.realizations;
-  DeviceBuffer<std::int8_t> fuel;
-  DeviceBuffer<float> slope, ws, wd, mst, pend, ros_real;
-  DeviceBuffer<std::uint8_t> burn;
-  if (!(fuel.alloc(plane) && slope.alloc(plane * 8) && ws.alloc(plane) && wd.alloc(plane) && mst.alloc(plane) && pend.alloc(total) &&
-        ros_real.alloc(total) && burn.alloc(total)))
-    return false;
-  if (!(fuel.upload(a.fuel) && slope.upload(a.slope) && ws.upload(a.wind_speed) && wd.upload(a.wind_dir) && mst.upload(a.moisture) &&
-        pend.upload(a.pending) && burn.upload(a.burning)))
+  const int row0 = a.row1 < 0 ? 0 : a.row0, row1 = a.row1 < 0 ? a.ny : a.row1;
+  if (row1 <= row0) return true;
+  FireDeviceState& st = *fire_state();
+  if (!st.reserve(plane, total)) return false;
+  // Static fields: upload once per FireFront (identified by its host buffers).
+  if (st.fuel_src != a.fuel || st.slope_src != a.slope) {
+    if (!(st.fuel.upload(a.fuel) && st.slope.upload(a.slope))) return false;
+    st.fuel_src = a.fuel;
+    st.slope_src = a.slope;
+  }
+  const std::size_t off = static_cast<std::size_t>(row0) * a.nx, wplane = static_cast<std::size_t>(row1 - row0) * a.nx;
+  // Forcing (may change between steps) and the ensemble state of the active rows.
+  if (!(copy_rows(st.ws.ptr, a.wind_speed, plane, off, wplane, 1, cudaMemcpyHostToDevice) &&
+        copy_rows(st.wd.ptr, a.wind_dir, plane, off, wplane, 1, cudaMemcpyHostToDevice) &&
+        copy_rows(st.mst.ptr, a.moisture, plane, off, wplane, 1, cudaMemcpyHostToDevice) &&
+        copy_rows(st.burn.ptr, a.burning, plane, off, wplane, a.realizations, cudaMemcpyHostToDevice) &&
+        copy_rows(st.pend.ptr, a.pending, plane, off, wplane, a.realizations, cudaMemcpyHostToDevice)))
     return false;
   FireStepArgs d = a;
-  d.fuel = fuel.ptr;
-  d.slope = slope.ptr;
-  d.wind_speed = ws.ptr;
-  d.wind_dir = wd.ptr;
-  d.moisture = mst.ptr;
-  d.burning = burn.ptr;
-  d.pending = pend.ptr;
-  fire_kernel<<<blocks_for(static_cast<long>(total), 256), 256>>>(d, ros_real.ptr);
+  d.fuel = st.fuel.ptr;
+  d.slope = st.slope.ptr;
+  d.wind_speed = st.ws.ptr;
+  d.wind_dir = st.wd.ptr;
+  d.moisture = st.mst.ptr;
+  d.burning = st.burn.ptr;
+  d.pending = st.pend.ptr;
+  d.row0 = row0;
+  d.row1 = row1;
+  const long work = static_cast<long>(wplane) * a.realizations;
+  fire_kernel<<<blocks_for(work, 256), 256>>>(d, st.ros_real.ptr);
+  fire_ros_max_kernel<<<blocks_for(static_cast<long>(wplane), 256), 256>>>(st.ros_real.ptr, static_cast<long>(wplane), a.realizations,
+                                                                           st.ros_window.ptr);
   if (!ok(cudaGetLastError()) || !ok(cudaDeviceSynchronize())) return false;
-  std::vector<float> rr(total);
-  if (!pend.download(a.pending) || !ros_real.download(rr.data())) return false;
-  for (std::size_t r = 0; r < static_cast<std::size_t>(a.realizations); ++r)
-    for (std::size_t c = 0; c < plane; ++c) a.ros_grid[c] = a.ros_grid[c] > rr[r * plane + c] ? a.ros_grid[c] : rr[r * plane + c];
-  return true;
+  if (!copy_rows(a.pending, st.pend.ptr, plane, off, wplane, a.realizations, cudaMemcpyDeviceToHost)) return false;
+  return ok(cudaMemcpy(a.ros_grid + off, st.ros_window.ptr, wplane * sizeof(float), cudaMemcpyDeviceToHost));
 }
 
 }  // namespace sprtzpp::cuda

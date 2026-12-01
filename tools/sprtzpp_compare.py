@@ -21,6 +21,14 @@ plus ``--angle-atol``. Direction is ill-conditioned in near-calm cells, so a
 relative test on the angle itself would flag differences far below the
 component tolerance.
 
+Float32 latitude/longitude auxiliary coordinates (``standard_name`` latitude
+or longitude) are computed in float64 by two independent geodesy
+implementations (pyproj in Python, a clean-room azimuthal-equidistant inverse
+in C++) and rounded to float32. A float64 round-off difference can flip that
+rounding, so these variables additionally accept one float32 unit in the last
+place (about 4e-6 degrees, i.e. sub-metre). Every other variable uses the
+plain ``atol + rtol * |b|`` test.
+
 Exit status is 0 when every compared product is within tolerance.
 """
 
@@ -61,7 +69,7 @@ class Report:
         return {"name": self.name, "ok": self.ok, "max_abs_diff": self.max_abs, "max_rel_diff": self.max_rel, "messages": self.messages[:20]}
 
 
-def _numeric_diff(a: np.ndarray, b: np.ndarray, rtol: float, atol: float, report: Report, label: str) -> None:
+def _numeric_diff(a: np.ndarray, b: np.ndarray, rtol: float, atol: float, report: Report, label: str, ulp32: bool = False) -> None:
     a = np.asarray(a, dtype=float)
     b = np.asarray(b, dtype=float)
     if a.shape != b.shape:
@@ -84,7 +92,11 @@ def _numeric_diff(a: np.ndarray, b: np.ndarray, rtol: float, atol: float, report
         rel = np.where(scale > 0, diff / np.where(scale > 0, scale, 1.0), diff)
         report.max_abs = max(report.max_abs, float(np.max(diff)))
         report.max_rel = max(report.max_rel, float(np.max(rel)))
-        bad = diff > atol + rtol * scale
+        limit = atol + rtol * scale
+        if ulp32:
+            # One float32 ulp for geodesy-derived lat/lon (see module docstring).
+            limit = np.maximum(limit, np.spacing(np.abs(fb[both]).astype(np.float32)).astype(float))
+        bad = diff > limit
         if np.any(bad):
             report.fail(f"{label}: {int(np.sum(bad))} value(s) outside tolerance (max abs {float(np.max(diff)):.3e})")
 
@@ -186,7 +198,9 @@ def compare_netcdf(ref: Path, cand: Path, rtol: float, atol: float, strict_types
                     speed = np.ma.filled(np.ma.asarray(a.variables[partner][...], dtype=float), np.nan)
                 _angle_diff(fx, fy, speed, rtol, atol, angle_atol, report, name)
             else:
-                _numeric_diff(fx, fy, rtol, atol, report, name)
+                standard = str(x.getncattr("standard_name")) if "standard_name" in x.ncattrs() else ""
+                geodesy32 = x.dtype == np.float32 and standard in {"latitude", "longitude"}
+                _numeric_diff(fx, fy, rtol, atol, report, name, ulp32=geodesy32)
     return report
 
 

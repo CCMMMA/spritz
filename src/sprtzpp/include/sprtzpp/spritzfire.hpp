@@ -8,14 +8,20 @@
 // RNG modes (``fire.rng_mode``):
 //  * ``numpy`` (default): one sequential ``default_rng(seed)`` stream shared by
 //    all realizations, bit-compatible with the Python suite.
-//  * ``parallel``: C++-only extension. Each CA transition draws from a
-//    counter-based hash of (seed, step, realization, cell, neighbour), so the
-//    sweep is order-independent and runs on OpenMP threads or CUDA with
-//    identical results; spotting uses one spawned stream per realization.
+//  * ``parallel``: opt-in extension, implemented identically in Python. Each
+//    CA transition draws from a counter-based hash of (seed, step,
+//    realization, cell, neighbour), so the sweep is order-independent and runs
+//    on OpenMP threads or CUDA with identical results; spotting uses one
+//    spawned stream per realization.
+//
+// Grid orientation: row index increases northward (``y = y0 + row * dy``),
+// column index eastward; neighbour k lies at bearing k * 45 degrees.
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "sprtzpp/config.hpp"
@@ -50,10 +56,27 @@ struct FireResult {
   std::vector<Snapshot> snapshots;
 };
 
+// Grid georeference of the fire products (``firefront.fire_grid_info``).
+struct FireGridInfo {
+  double dx = 1.0, dy = 1.0, x0 = 0.0, y0 = 0.0;
+  std::vector<float> lat, lon;  // (ny, nx) when georeferenced, else empty
+};
+
+// ``firefront.ignition_schedule``: (row, col, seconds from start) cells and the
+// ISO-8601 UTC run start (earliest ignition time) when known.
+struct IgnitionSchedule {
+  std::vector<std::tuple<long, long, double>> cells;
+  std::optional<std::string> origin_iso;
+};
+IgnitionSchedule ignition_schedule(const SuiteConfig& config);
+FireGridInfo fire_grid_info(const SuiteConfig& config);
+
 class FireFront {
  public:
   FireFront(std::vector<float> dem, std::vector<std::int8_t> fuel, std::size_t ny, std::size_t nx, FireConfig cfg, double dx);
   void set_ignitions(const std::vector<std::pair<long, long>>& cells, double t0);
+  // Cells ignited at their own time (seconds from the run start).
+  void schedule_ignitions(std::vector<std::tuple<long, long, double>> cells);
   FireResult run(const std::vector<float>& wind_speed, const std::vector<float>& wind_dir, const std::vector<float>* moisture,
                  double t_start, bool use_gpu);
   std::vector<float> fire_probability() const;
@@ -65,17 +88,33 @@ class FireFront {
  private:
   void ca_step_numpy(const float* ws, const float* wd, const float* mst, double t, double dt);
   void ca_step_parallel(const float* ws, const float* wd, const float* mst, double t, double dt, std::uint64_t step, bool use_gpu);
-  void commit_and_intensity(const std::vector<float>& ros_grid, const float* mst, double t, double dt);
+  // Commits pending arrivals and records the inputs of the step intensity;
+  // takes ``ros_grid`` by swap (the caller's vector is left unspecified).
+  void commit_and_intensity(std::vector<float>& ros_grid, const float* mst, double t, double dt);
+  // Byram intensity of the last step, evaluated lazily (as in Python) because
+  // only snapshots, the result and spotting read it.
+  const std::vector<float>& current_intensity();
   int spotting_step(const float* ws, const float* wd, double t);
+  void apply_scheduled(double t, double t_start);
+  // Mark a cell burning and grow the burning bounding box.
+  void ignite(std::size_t idx, float when);
+  // Burning bounding box padded by ``pad`` cells: {r0, r1, c0, c1} (half-open).
+  bool active_window(long pad, long& r0, long& r1, long& c0, long& c1) const;
 
   std::size_t ny_, nx_;
   long R_;
   FireConfig cfg_;
   double dx_;
   std::vector<float> dem_, slope_;
+  std::vector<double> slope_factor_;  // f_slope per (cell, neighbour)
+  std::vector<std::tuple<long, long, double>> scheduled_;
+  long bb_r0_, bb_r1_, bb_c0_, bb_c1_;  // burning bounding box (inclusive), empty when r0 > r1
   std::vector<std::int8_t> fuel_;
   std::vector<std::uint8_t> burning_;
   std::vector<float> arrived_, pending_, intensity_;
+  std::vector<float> intensity_ros_;    // ROS of the last step (input of intensity_)
+  const float* intensity_mst_ = nullptr;  // moisture of the last step
+  bool intensity_dirty_ = false;
   std::vector<Snapshot> snapshots_;
   Generator rng_;
   std::vector<Generator> spot_rngs_;
@@ -87,7 +126,8 @@ std::vector<float> buoyancy_corrected_wind(const std::vector<float>& ws, const s
                                            std::size_t nx, const BuoyancyConfig& cfg);
 
 // I/O (``firefront_io``).
-void write_netcdf(const std::string& path, const FireResult& r, double dx, double dy, const FireConfig& cfg, const std::string& t_start);
+void write_netcdf(const std::string& path, const FireResult& r, const FireGridInfo& grid, const FireConfig& cfg,
+                  const std::optional<std::string>& t_start);
 void write_json_result(const std::string& path, const FireResult& r);
 void write_csv(const std::string& path, const FireResult& r);
 Json geojson_perimeters(const std::vector<Snapshot>& snaps, std::size_t ny, std::size_t nx, double threshold);

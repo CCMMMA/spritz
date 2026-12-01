@@ -46,6 +46,25 @@ sprtz-backward --config examples/backward_firefront.json --model firefront --out
 
 The output contains `ignition_likelihood[y,x]`. The current clean-room estimator favors upwind cells that could plausibly reach observed burned points under an anisotropic spread footprint.
 
+All backward models accept `--format json|csv|netcdf`. The NetCDF product is
+CF-1.8 with projected `x`/`y` coordinates in metres (ascending northward, the
+same orientation as SpritzMet and SpritzFire), the likelihood variable
+(`source_likelihood` or `ignition_likelihood`, unitless, summing to 1) and,
+when the configuration has a geographic centre, 2-D `lat`/`lon` auxiliary
+coordinates. It can be mapped directly with `tools/plotter.py`:
+
+```bash
+sprtz-backward --config examples/backward_firefront.json --model firefront --output output_backward_fire/ignition_likelihood.nc --format netcdf
+MPLBACKEND=Agg python tools/plotter.py output_backward_fire/ignition_likelihood.nc --variable ignition_likelihood --no-vectors --output output_backward_fire/ignition_likelihood.png
+```
+
+The upwind unit vector uses `ex = sin(wind_dir)`, `ey = cos(wind_dir)` with
+`y` pointing north, consistent with the forward fire and dispersion models.
+
+| Use case 10: source likelihood | Use case 11: ignition likelihood |
+| --- | --- |
+| ![Source likelihood](assets/uc06plus/uc10_source_likelihood_map.png) | ![Ignition likelihood](assets/uc06plus/uc11_ignition_likelihood_map.png) |
+
 ## Interpretation
 
 Use backward outputs as ranked candidate maps. Review the highest-likelihood cells against terrain, land cover, incident reports, time stamps, and independent observations. Do not use backward likelihood as legal or regulatory proof without external validation.

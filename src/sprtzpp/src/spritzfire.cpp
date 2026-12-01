@@ -17,8 +17,10 @@
 
 #include "sprtzpp/cuda_kernels.hpp"
 #include "sprtzpp/datetime.hpp"
+#include "sprtzpp/geodesy.hpp"
 #include "sprtzpp/log.hpp"
 #include "sprtzpp/netcdf.hpp"
+#include "sprtzpp/netcdf_cf.hpp"
 #include "sprtzpp/parallel.hpp"
 
 namespace sprtzpp::spritzfire {
@@ -34,14 +36,14 @@ constexpr double P_NOM[7][7] = {
     {0.00, 0.40, 0.55, 0.45, 0.60, 0.35, 0.25}, {0.00, 0.35, 0.45, 0.50, 0.50, 0.30, 0.20},
     {0.00, 0.55, 0.65, 0.55, 0.75, 0.45, 0.35}, {0.00, 0.25, 0.30, 0.25, 0.35, 0.20, 0.15},
     {0.00, 0.15, 0.20, 0.15, 0.25, 0.12, 0.10}};
-constexpr int NEIGHBOR_DR[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
+// Row index increases northward (``y = y0 + row * dy``); neighbour k lies at
+// bearing k * 45 degrees clockwise from north.
+constexpr int NEIGHBOR_DR[8] = {1, 1, 0, -1, -1, -1, 0, 1};
 constexpr int NEIGHBOR_DC[8] = {0, 1, 1, 1, 0, -1, -1, -1};
 constexpr bool IS_DIAGONAL[8] = {false, true, false, true, false, true, false, true};
 constexpr double PI = 3.141592653589793;
 const double NEIGHBOR_BEARING[8] = {0.0, PI / 4, PI / 2, 3 * PI / 4, PI, 5 * PI / 4, 3 * PI / 2, 7 * PI / 4};
 constexpr double SQRT2 = 1.4142135623730951;
-// Fixed demo-domain cell size used by the Python FireFront (``cfg_dx``).
-constexpr double FIRE_DEFAULT_DX_M = 100.0;
 // RandomFront spotting constants.
 constexpr double RHO_FIREBRAND = 700.0;
 constexpr double RHO_AIR = 1.2;
@@ -98,6 +100,10 @@ double counter_uniform(std::uint64_t seed, std::uint64_t step, std::uint64_t rea
 FireFront::FireFront(std::vector<float> dem, std::vector<std::int8_t> fuel, std::size_t ny, std::size_t nx, FireConfig cfg, double dx)
     : ny_(ny), nx_(nx), R_(cfg.realizations), cfg_(std::move(cfg)), dx_(dx), dem_(std::move(dem)), fuel_(std::move(fuel)),
       rng_(static_cast<std::uint64_t>(cfg_.seed)) {
+  bb_r0_ = static_cast<long>(ny);
+  bb_r1_ = -1;
+  bb_c0_ = static_cast<long>(nx);
+  bb_c1_ = -1;
   if (dem_.size() != ny * nx || fuel_.size() != ny * nx) throw DataFormatError("dem and fuel must have same shape");
   // Slopes toward each neighbour (degrees, float32), with edge padding.
   slope_.assign(ny * nx * 8, 0.0f);
@@ -110,6 +116,9 @@ FireFront::FireFront(std::vector<float> dem, std::vector<std::int8_t> fuel, std:
         float rise = dem_[static_cast<std::size_t>(rr) * nx + static_cast<std::size_t>(cc)] - dem_[r * nx + c];
         slope_[(r * nx + c) * 8 + static_cast<std::size_t>(k)] = degrees_f(std::atan2(rise, dist));
       }
+  // f_slope per (cell, neighbour): the same doubles as evaluating it per draw.
+  slope_factor_.resize(slope_.size());
+  for (std::size_t i = 0; i < slope_.size(); ++i) slope_factor_[i] = f_slope(static_cast<double>(slope_[i]));
   const std::size_t total = static_cast<std::size_t>(R_) * ny * nx;
   burning_.assign(total, 0);
   arrived_.assign(total, std::numeric_limits<float>::infinity());
@@ -128,40 +137,113 @@ void FireFront::set_ignitions(const std::vector<std::pair<long, long>>& cells, d
       burning_[static_cast<std::size_t>(real) * ny_ * nx_ + cell] = 1;
       arrived_[static_cast<std::size_t>(real) * ny_ * nx_ + cell] = static_cast<float>(t0);
     }
+    ignite(cell, static_cast<float>(t0));
   }
 }
 
-// Sequential sweep sharing one stream across realizations (Python order).
+void FireFront::ignite(std::size_t idx, float /*when*/) {
+  const std::size_t cell = idx % (ny_ * nx_);
+  const long r = static_cast<long>(cell / nx_), c = static_cast<long>(cell % nx_);
+  bb_r0_ = std::min(bb_r0_, r);
+  bb_r1_ = std::max(bb_r1_, r);
+  bb_c0_ = std::min(bb_c0_, c);
+  bb_c1_ = std::max(bb_c1_, c);
+}
+
+bool FireFront::active_window(long pad, long& r0, long& r1, long& c0, long& c1) const {
+  if (bb_r0_ > bb_r1_) return false;
+  r0 = std::max(bb_r0_ - pad, 0L);
+  r1 = std::min(bb_r1_ + pad + 1, static_cast<long>(ny_));
+  c0 = std::max(bb_c0_ - pad, 0L);
+  c1 = std::min(bb_c1_ + pad + 1, static_cast<long>(nx_));
+  return true;
+}
+
+void FireFront::schedule_ignitions(std::vector<std::tuple<long, long, double>> cells) {
+  std::stable_sort(cells.begin(), cells.end(), [](const auto& a, const auto& b) { return std::get<2>(a) < std::get<2>(b); });
+  scheduled_ = std::move(cells);
+}
+
+// ``FireFront._apply_scheduled``: ignite every scheduled cell whose time has come.
+void FireFront::apply_scheduled(double t, double t_start) {
+  const std::size_t plane = ny_ * nx_;
+  while (!scheduled_.empty() && t_start + std::get<2>(scheduled_.front()) <= t + 1e-9) {
+    auto [r, c, t_ign] = scheduled_.front();
+    scheduled_.erase(scheduled_.begin());
+    if (r < 0 || c < 0 || r >= static_cast<long>(ny_) || c >= static_cast<long>(nx_)) continue;
+    const std::size_t cell = static_cast<std::size_t>(r) * nx_ + static_cast<std::size_t>(c);
+    if (fuel_[cell] == 0) continue;
+    const float when = static_cast<float>(t_start + t_ign);
+    for (long real = 0; real < R_; ++real) {
+      const std::size_t i = static_cast<std::size_t>(real) * plane + cell;
+      if (!burning_[i]) arrived_[i] = when;
+      burning_[i] = 1;
+    }
+    ignite(cell, when);
+  }
+}
+
+// Sequential stream shared across realizations (Python ``_ca_step`` order).
+//
+// Phase 1 (OpenMP over realizations) enumerates, inside the burning bounding
+// box, every (burning source, neighbour) candidate in the reference order and
+// evaluates its wind/slope/moisture factors and transition probability; these
+// tests do not depend on the random stream.  Phase 2 walks the candidates
+// serially in realization-major order, re-checks the only test that can
+// change within a step (a target committing in this step), draws one uniform
+// per tested candidate and applies accepted transitions.  The draws, doubles
+// and updates are therefore identical to the single-loop reference.
 void FireFront::ca_step_numpy(const float* ws, const float* wd, const float* mst, double t, double dt) {
   const std::size_t plane = ny_ * nx_;
   const bool wang = cfg_.ros_model == "wang";
   const float limit = static_cast<float>(t + dt);
   std::vector<float> ros_grid(plane, 0.0f);
-  std::vector<std::size_t> sources;
+  long r0, r1, c0, c1;
+  if (!active_window(0, r0, r1, c0, c1)) {
+    commit_and_intensity(ros_grid, mst, t, dt);
+    return;
+  }
+  struct Candidate {
+    std::size_t tgt;
+    int k, fj;
+    double p, fw, fs, fm;
+  };
+  std::vector<std::vector<Candidate>> cands(static_cast<std::size_t>(R_));
+#pragma omp parallel for schedule(dynamic, 1)
   for (long real = 0; real < R_; ++real) {
     const std::size_t off = static_cast<std::size_t>(real) * plane;
-    sources.clear();
-    for (std::size_t cell = 0; cell < plane; ++cell)
-      if (burning_[off + cell]) sources.push_back(cell);
-    for (std::size_t src : sources) {
-      const long r = static_cast<long>(src / nx_), c = static_cast<long>(src % nx_);
-      const int fi = fuel_[src];
-      for (int k = 0; k < 8; ++k) {
-        long nr = r + NEIGHBOR_DR[k], nc = c + NEIGHBOR_DC[k];
-        if (nr < 0 || nr >= static_cast<long>(ny_) || nc < 0 || nc >= static_cast<long>(nx_)) continue;
-        std::size_t tgt = static_cast<std::size_t>(nr) * nx_ + static_cast<std::size_t>(nc);
-        if (burning_[off + tgt]) continue;
-        if (pending_[off + tgt] <= limit) continue;
-        int fj = fuel_[tgt];
-        if (fj == 0) continue;
-        double sl = slope_[src * 8 + static_cast<std::size_t>(k)];
-        double p = transition_probability(fi, fj, NEIGHBOR_BEARING[k], wd[tgt], ws[tgt], sl, mst[tgt], wang);
-        if (rng_.random() >= p) continue;
-        double rj = ros(fj, ws[tgt], wd[tgt], NEIGHBOR_BEARING[k], sl, mst[tgt], wang);
-        if (static_cast<float>(rj) > ros_grid[tgt]) ros_grid[tgt] = static_cast<float>(rj);
-        float cand = static_cast<float>(t + transition_time(rj, dx_, IS_DIAGONAL[k]));
-        if (cand < pending_[off + tgt]) pending_[off + tgt] = cand;
+    auto& out = cands[static_cast<std::size_t>(real)];
+    for (long r = r0; r < r1; ++r)
+      for (long c = c0; c < c1; ++c) {
+        const std::size_t src = static_cast<std::size_t>(r) * nx_ + static_cast<std::size_t>(c);
+        if (!burning_[off + src]) continue;
+        const int fi = fuel_[src];
+        for (int k = 0; k < 8; ++k) {
+          long nr = r + NEIGHBOR_DR[k], nc = c + NEIGHBOR_DC[k];
+          if (nr < 0 || nr >= static_cast<long>(ny_) || nc < 0 || nc >= static_cast<long>(nx_)) continue;
+          std::size_t tgt = static_cast<std::size_t>(nr) * nx_ + static_cast<std::size_t>(nc);
+          if (burning_[off + tgt]) continue;
+          if (pending_[off + tgt] <= limit) continue;
+          int fj = fuel_[tgt];
+          if (fj == 0) continue;
+          const double fw = wang ? f_wind_wang(NEIGHBOR_BEARING[k], wd[tgt], ws[tgt]) : f_wind_classic(NEIGHBOR_BEARING[k], wd[tgt], ws[tgt]);
+          const double fs = slope_factor_[src * 8 + static_cast<std::size_t>(k)];
+          const double fm = f_moisture(mst[tgt]);
+          const double base = P_NOM[fi][fj];
+          const double p = base <= 0.0 ? 0.0 : std::min(1.0, base * fw * fs * fm);
+          out.push_back({tgt, k, fj, p, fw, fs, fm});
+        }
       }
+  }
+  for (long real = 0; real < R_; ++real) {
+    const std::size_t off = static_cast<std::size_t>(real) * plane;
+    for (const Candidate& q : cands[static_cast<std::size_t>(real)]) {
+      if (pending_[off + q.tgt] <= limit) continue;  // committed earlier in this step: no draw
+      if (rng_.random() >= q.p) continue;
+      double rj = std::max(1e-5, NOMINAL_ROS[q.fj] * q.fw * q.fs * q.fm);
+      if (static_cast<float>(rj) > ros_grid[q.tgt]) ros_grid[q.tgt] = static_cast<float>(rj);
+      float cand = static_cast<float>(t + transition_time(rj, dx_, IS_DIAGONAL[q.k]));
+      if (cand < pending_[off + q.tgt]) pending_[off + q.tgt] = cand;
     }
   }
   commit_and_intensity(ros_grid, mst, t, dt);
@@ -174,9 +256,17 @@ void FireFront::ca_step_parallel(const float* ws, const float* wd, const float* 
   const bool wang = cfg_.ros_model == "wang";
   std::vector<float> ros_grid(plane, 0.0f);
   if (use_gpu) {
+    long gr0, gr1, gc0, gc1;
+    if (!active_window(1, gr0, gr1, gc0, gc1)) {
+      commit_and_intensity(ros_grid, mst, t, dt);
+      return;
+    }
     cuda::FireStepArgs a{static_cast<int>(ny_), static_cast<int>(nx_), static_cast<int>(R_), fuel_.data(), slope_.data(), ws, wd, mst,
                          burning_.data(), pending_.data(), ros_grid.data(), t, dt, dx_, wang ? 1 : 0,
                          static_cast<std::uint64_t>(cfg_.seed), step};
+    // Sweep and transfer only the rows of the padded burning bounding box.
+    a.row0 = static_cast<int>(gr0);
+    a.row1 = static_cast<int>(gr1);
     if (cuda::fire_ca_step(a)) {
       commit_and_intensity(ros_grid, mst, t, dt);
       return;
@@ -184,13 +274,21 @@ void FireFront::ca_step_parallel(const float* ws, const float* wd, const float* 
     SPRTZ_LOG_WARN("SpritzFire: CUDA CA step failed; falling back to OpenMP");
   }
   const float limit = static_cast<float>(t + dt);
-  std::vector<float> ros_real(static_cast<std::size_t>(R_) * plane, 0.0f);
-  const long long total = static_cast<long long>(R_) * static_cast<long long>(plane);
+  long r0, r1, c0, c1;
+  if (!active_window(1, r0, r1, c0, c1)) {
+    commit_and_intensity(ros_grid, mst, t, dt);
+    return;
+  }
+  // Only the burning bounding box padded by one cell can receive fire.
+  const std::size_t wh = static_cast<std::size_t>(r1 - r0), ww = static_cast<std::size_t>(c1 - c0), wplane = wh * ww;
+  std::vector<float> ros_real(static_cast<std::size_t>(R_) * wplane, 0.0f);
+  const long long total = static_cast<long long>(R_) * static_cast<long long>(wplane);
   // Pre-step burning state is read-only during the sweep; every target cell
   // is owned by one iteration, so the result is thread-count independent.
 #pragma omp parallel for schedule(static)
   for (long long q = 0; q < total; ++q) {
-    std::size_t real = static_cast<std::size_t>(q) / plane, tgt = static_cast<std::size_t>(q) % plane;
+    const std::size_t real = static_cast<std::size_t>(q) / wplane, wcell = static_cast<std::size_t>(q) % wplane;
+    const std::size_t tgt = (static_cast<std::size_t>(r0) + wcell / ww) * nx_ + static_cast<std::size_t>(c0) + wcell % ww;
     std::size_t off = real * plane;
     if (burning_[off + tgt] || pending_[off + tgt] <= limit) continue;
     int fj = fuel_[tgt];
@@ -202,34 +300,78 @@ void FireFront::ca_step_parallel(const float* ws, const float* wd, const float* 
       if (r < 0 || r >= static_cast<long>(ny_) || c < 0 || c >= static_cast<long>(nx_)) continue;
       std::size_t src = static_cast<std::size_t>(r) * nx_ + static_cast<std::size_t>(c);
       if (!burning_[off + src]) continue;
-      double sl = slope_[src * 8 + static_cast<std::size_t>(k)];
-      double p = transition_probability(fuel_[src], fj, NEIGHBOR_BEARING[k], wd[tgt], ws[tgt], sl, mst[tgt], wang);
+      const double fw = wang ? f_wind_wang(NEIGHBOR_BEARING[k], wd[tgt], ws[tgt]) : f_wind_classic(NEIGHBOR_BEARING[k], wd[tgt], ws[tgt]);
+      const double fs = slope_factor_[src * 8 + static_cast<std::size_t>(k)], fm = f_moisture(mst[tgt]);
+      const double base = P_NOM[fuel_[src]][fj];
+      const double p = base <= 0.0 ? 0.0 : std::min(1.0, base * fw * fs * fm);
       if (counter_uniform(static_cast<std::uint64_t>(cfg_.seed), step, real, src, static_cast<std::uint64_t>(k)) >= p) continue;
-      double rj = ros(fj, ws[tgt], wd[tgt], NEIGHBOR_BEARING[k], sl, mst[tgt], wang);
+      double rj = std::max(1e-5, NOMINAL_ROS[fj] * fw * fs * fm);
       best_ros = std::max(best_ros, static_cast<float>(rj));
       pend = std::min(pend, static_cast<float>(t + transition_time(rj, dx_, IS_DIAGONAL[k])));
     }
     pending_[off + tgt] = pend;
-    ros_real[off + tgt] = best_ros;
+    ros_real[real * wplane + wcell] = best_ros;
   }
   for (std::size_t real = 0; real < static_cast<std::size_t>(R_); ++real)
-    for (std::size_t c = 0; c < plane; ++c) ros_grid[c] = std::max(ros_grid[c], ros_real[real * plane + c]);
+    for (std::size_t wc = 0; wc < wplane; ++wc) {
+      const std::size_t c = (static_cast<std::size_t>(r0) + wc / ww) * nx_ + static_cast<std::size_t>(c0) + wc % ww;
+      ros_grid[c] = std::max(ros_grid[c], ros_real[real * wplane + wc]);
+    }
   commit_and_intensity(ros_grid, mst, t, dt);
 }
 
-void FireFront::commit_and_intensity(const std::vector<float>& ros_grid, const float* mst, double t, double dt) {
+void FireFront::commit_and_intensity(std::vector<float>& ros_grid, const float* mst, double t, double dt) {
   const float limit = static_cast<float>(t + dt);
-  for (std::size_t i = 0; i < burning_.size(); ++i)
-    if (pending_[i] <= limit && !burning_[i]) {
-      burning_[i] = 1;
-      arrived_[i] = std::min(arrived_[i], pending_[i]);
-    }
-  // Byram intensity: available fuel load x heat of combustion x ROS.
-  for (std::size_t c = 0; c < ny_ * nx_; ++c) {
+  const std::size_t plane = ny_ * nx_;
+  // Pending arrivals exist only next to burning cells: the burning bounding
+  // box padded by one cell covers every cell that can commit.
+  long r0, r1, c0, c1;
+  if (active_window(1, r0, r1, c0, c1)) {
+    // Every element is updated independently; only the burning bounding box
+    // is shared, so it is min/max-reduced over threads (order-free).
+    long nr0 = bb_r0_, nr1 = bb_r1_, nc0 = bb_c0_, nc1 = bb_c1_;
+#pragma omp parallel for collapse(2) schedule(static) reduction(min : nr0, nc0) reduction(max : nr1, nc1)
+    for (long real = 0; real < R_; ++real)
+      for (long r = r0; r < r1; ++r)
+        for (long c = c0; c < c1; ++c) {
+          const std::size_t i = static_cast<std::size_t>(real) * plane + static_cast<std::size_t>(r) * nx_ + static_cast<std::size_t>(c);
+          if (pending_[i] <= limit && !burning_[i]) {
+            burning_[i] = 1;
+            arrived_[i] = std::min(arrived_[i], pending_[i]);
+            nr0 = std::min(nr0, r);
+            nr1 = std::max(nr1, r);
+            nc0 = std::min(nc0, c);
+            nc1 = std::max(nc1, c);
+          }
+        }
+    bb_r0_ = nr0;
+    bb_r1_ = nr1;
+    bb_c0_ = nc0;
+    bb_c1_ = nc1;
+  }
+  // The full-grid intensity is deferred to ``current_intensity()``: the ROS
+  // grid is kept by swap and the moisture plane outlives the time loop, so
+  // the lazily evaluated field is identical to an eager one.
+  intensity_ros_.swap(ros_grid);
+  intensity_mst_ = mst;
+  intensity_dirty_ = true;
+}
+
+const std::vector<float>& FireFront::current_intensity() {
+  if (!intensity_dirty_) return intensity_;
+  const std::size_t plane = ny_ * nx_;
+  const float* mst = intensity_mst_;
+  const float* ros_grid = intensity_ros_.data();
+  // Byram intensity: available fuel load x heat of combustion x ROS, with
+  // the moisture fraction promoted to double as in ``byram_intensity``.
+#pragma omp parallel for schedule(static)
+  for (std::size_t c = 0; c < plane; ++c) {
     int f = std::min(std::max<int>(fuel_[c], 0), 6);
-    double available = NOMINAL_FUEL_LOAD[f] * static_cast<double>(1.0f - mst[c]);
+    double available = NOMINAL_FUEL_LOAD[f] * (1.0 - static_cast<double>(mst[c]));
     intensity_[c] = static_cast<float>(available * HEAT_OF_COMBUSTION_KJ_KG * static_cast<double>(ros_grid[c]));
   }
+  intensity_dirty_ = false;
+  return intensity_;
 }
 
 int FireFront::spotting_step(const float* ws, const float* wd, double t) {
@@ -245,6 +387,7 @@ int FireFront::spotting_step(const float* ws, const float* wd, double t) {
   }
   const float abl = static_cast<float>(sc.abl_height_m);
   int n_spot = 0;
+  const std::vector<float>& intensity = current_intensity();
   std::vector<std::size_t> sources;
   std::vector<double> dists(static_cast<std::size_t>(sc.n_firebrands_per_cell)), az(dists.size());
   for (long real = 0; real < R_; ++real) {
@@ -254,7 +397,7 @@ int FireFront::spotting_step(const float* ws, const float* wd, double t) {
     for (std::size_t cell = 0; cell < plane; ++cell)
       if (burning_[off + cell]) sources.push_back(cell);
     for (std::size_t src : sources) {
-      double inten = intensity_[src];
+      double inten = intensity[src];
       if (inten < sc.intensity_threshold_kw_m) continue;
       double h_max = std::min(LOFT_COEFFICIENT * std::pow(inten / sc.firebrand_radius_m, LOFT_EXPONENT), static_cast<double>(abl));
       if (settling < 1e-6) continue;
@@ -265,13 +408,14 @@ int FireFront::spotting_step(const float* ws, const float* wd, double t) {
       for (auto& a : az) a = g.normal(static_cast<double>(wd[src]), sc.sigma_angular_rad);
       long r = static_cast<long>(src / nx_), c = static_cast<long>(src % nx_);
       for (std::size_t i = 0; i < dists.size(); ++i) {
-        long nr = r + static_cast<long>(std::nearbyint(-dists[i] * std::cos(az[i]) / dx_));
+        long nr = r + static_cast<long>(std::nearbyint(dists[i] * std::cos(az[i]) / dx_));
         long nc = c + static_cast<long>(std::nearbyint(dists[i] * std::sin(az[i]) / dx_));
         if (nr < 0 || nc < 0 || nr >= static_cast<long>(ny_) || nc >= static_cast<long>(nx_)) continue;
         std::size_t tgt = static_cast<std::size_t>(nr) * nx_ + static_cast<std::size_t>(nc);
         if (burning_[off + tgt] || fuel_[tgt] == 0) continue;
         burning_[off + tgt] = 1;
         arrived_[off + tgt] = static_cast<float>(t);
+        ignite(tgt, static_cast<float>(t));
         ++n_spot;
       }
     }
@@ -281,26 +425,44 @@ int FireFront::spotting_step(const float* ws, const float* wd, double t) {
 
 std::vector<float> FireFront::fire_probability() const {
   const std::size_t plane = ny_ * nx_;
-  std::vector<float> out(plane);
-  for (std::size_t c = 0; c < plane; ++c) {
-    double count = 0;
-    for (long r = 0; r < R_; ++r) count += burning_[static_cast<std::size_t>(r) * plane + c];
-    out[c] = static_cast<float>(count / static_cast<double>(R_));
+  std::vector<float> out(plane, 0.0f);
+  long r0, r1, c0, c1;
+  if (!active_window(0, r0, r1, c0, c1)) return out;  // nothing has burned
+  // Cells outside the burning bounding box are 0 in every realization. Rows
+  // are independent; counts are integers, so the result is order-free.
+  const std::size_t ww = static_cast<std::size_t>(c1 - c0);
+#pragma omp parallel for schedule(static)
+  for (long r = r0; r < r1; ++r) {
+    std::vector<std::uint32_t> count(ww, 0);
+    const std::size_t row = static_cast<std::size_t>(r) * nx_ + static_cast<std::size_t>(c0);
+    for (long real = 0; real < R_; ++real) {
+      const std::uint8_t* b = burning_.data() + static_cast<std::size_t>(real) * plane + row;
+      for (std::size_t j = 0; j < ww; ++j) count[j] += b[j];
+    }
+    for (std::size_t j = 0; j < ww; ++j) out[row + j] = static_cast<float>(static_cast<double>(count[j]) / static_cast<double>(R_));
   }
   return out;
 }
 
 std::vector<float> FireFront::mean_arrival_time() const {
   const std::size_t plane = ny_ * nx_;
-  std::vector<float> out(plane);
-  for (std::size_t c = 0; c < plane; ++c) {
-    float total = 0.0f;
-    long long count = 0;
-    for (long r = 0; r < R_; ++r) {
-      float a = arrived_[static_cast<std::size_t>(r) * plane + c];
-      if (std::isfinite(a)) total += a, ++count;
+  std::vector<float> out(plane, std::nanf(""));
+  long r0, r1, c0, c1;
+  if (!active_window(0, r0, r1, c0, c1)) return out;  // no arrival anywhere
+  const std::size_t ww = static_cast<std::size_t>(c1 - c0);
+  // Each cell still sums its realizations in ascending order (float32), as before.
+#pragma omp parallel for schedule(static)
+  for (long r = r0; r < r1; ++r) {
+    std::vector<float> total(ww, 0.0f);
+    std::vector<long long> count(ww, 0);
+    const std::size_t row = static_cast<std::size_t>(r) * nx_ + static_cast<std::size_t>(c0);
+    for (long real = 0; real < R_; ++real) {
+      const float* a = arrived_.data() + static_cast<std::size_t>(real) * plane + row;
+      for (std::size_t j = 0; j < ww; ++j)
+        if (std::isfinite(a[j])) total[j] += a[j], ++count[j];
     }
-    out[c] = count > 0 ? static_cast<float>(static_cast<double>(total) / static_cast<double>(count)) : std::nanf("");
+    for (std::size_t j = 0; j < ww; ++j)
+      out[row + j] = count[j] > 0 ? static_cast<float>(static_cast<double>(total[j]) / static_cast<double>(count[j])) : std::nanf("");
   }
   return out;
 }
@@ -310,7 +472,7 @@ FireResult FireFront::run(const std::vector<float>& ws, const std::vector<float>
   const std::size_t plane = ny_ * nx_;
   if (ws.size() % plane || wd.size() % plane) throw DataFormatError("meteorology arrays must match fire grid");
   std::vector<float> mst = moisture ? *moisture : std::vector<float>(plane, static_cast<float>(cfg_.moisture_default));
-  if (std::none_of(burning_.begin(), burning_.end(), [](std::uint8_t b) { return b != 0; }))
+  if (scheduled_.empty() && std::none_of(burning_.begin(), burning_.end(), [](std::uint8_t b) { return b != 0; }))
     set_ignitions({{static_cast<long>(ny_ / 2), static_cast<long>(nx_ / 2)}}, t_start);
   const std::size_t nt_ws = ws.size() / plane, nt_m = mst.size() / plane;
   const double dt_step = std::min(60.0, std::max(1.0, cfg_.t_max_seconds / 200.0));
@@ -325,6 +487,7 @@ FireResult FireFront::run(const std::vector<float>& ws, const std::vector<float>
     const float* w = ws.data() + idx * plane;
     const float* d = wd.data() + idx * plane;
     const float* m = mst.data() + std::min(idx, nt_m - 1) * plane;
+    apply_scheduled(t, t_start);
     if (parallel_rng) ca_step_parallel(w, d, m, t, dt_step, step, use_gpu);
     else ca_step_numpy(w, d, m, t, dt_step);
     if (spotting) {
@@ -332,7 +495,7 @@ FireResult FireFront::run(const std::vector<float>& ws, const std::vector<float>
       if (n) SPRTZ_LOG_DEBUG("t=%.0f: RandomFront spotted %d new ignitions", t, n);
     }
     if (t >= next_out - 1e-9) {
-      snapshots_.push_back({t, fire_probability(), intensity_});
+      snapshots_.push_back({t, fire_probability(), current_intensity()});
       next_out += cfg_.output_interval_seconds;
     }
     t += dt_step;
@@ -343,7 +506,7 @@ FireResult FireFront::run(const std::vector<float>& ws, const std::vector<float>
   res.nx = nx_;
   res.fire_probability = fire_probability();
   res.arrival_time = mean_arrival_time();
-  res.intensity = intensity_;
+  res.intensity = current_intensity();
   res.snapshots = snapshots_;
   return res;
 }
@@ -434,7 +597,9 @@ std::string now_iso_utc() {
 }
 }  // namespace
 
-void write_netcdf(const std::string& path, const FireResult& r, double dx, double dy, const FireConfig& cfg, const std::string& t_start) {
+void write_netcdf(const std::string& path, const FireResult& r, const FireGridInfo& grid, const FireConfig& cfg,
+                  const std::optional<std::string>& t_start) {
+  const double dx = grid.dx, dy = grid.dy;
   fs::path p(path);
   if (p.has_parent_path()) fs::create_directories(p.parent_path());
   auto snaps = snaps_or_final(r);
@@ -459,7 +624,15 @@ void write_netcdf(const std::string& path, const FireResult& r, double dx, doubl
     f.att_text(-1, "history", now_iso_utc() + ": sprtzfire run");
     int tv = f.def_var("time", nct::DOUBLE, {"time"});
     f.att_text(tv, "standard_name", "time");
-    f.att_text(tv, "units", "seconds since " + t_start);
+    f.att_text(tv, "axis", "T");
+    f.att_text(tv, "calendar", "proleptic_gregorian");
+    std::optional<std::string> units = t_start ? cf_time_units(*t_start) : std::nullopt;
+    if (units) {
+      f.att_text(tv, "units", *units);
+    } else {
+      f.att_text(tv, "units", "seconds since 1970-01-01 00:00:00 UTC");
+      f.att_text(tv, "comment", "No absolute UTC datetime was available; value is seconds since simulation start.");
+    }
     std::vector<double> times;
     for (const auto& s : snaps) times.push_back(s.t);
     f.put_double(tv, times);
@@ -469,9 +642,11 @@ void write_netcdf(const std::string& path, const FireResult& r, double dx, doubl
     f.att_text(yv, "standard_name", "projection_y_coordinate");
     f.att_text(xv, "units", "m");
     f.att_text(yv, "units", "m");
+    f.att_text(xv, "axis", "X");
+    f.att_text(yv, "axis", "Y");
     std::vector<double> xs(nx), ys(ny);
-    for (std::size_t i = 0; i < nx; ++i) xs[i] = static_cast<double>(static_cast<float>(i) * static_cast<float>(dx));
-    for (std::size_t j = 0; j < ny; ++j) ys[j] = static_cast<double>(static_cast<float>(j) * static_cast<float>(dy));
+    for (std::size_t i = 0; i < nx; ++i) xs[i] = static_cast<double>(static_cast<float>(grid.x0 + static_cast<double>(i) * dx));
+    for (std::size_t j = 0; j < ny; ++j) ys[j] = static_cast<double>(static_cast<float>(grid.y0 + static_cast<double>(j) * dy));
     f.put_double(xv, xs);
     f.put_double(yv, ys);
     auto nan2 = nan_grid(ny * nx);
@@ -480,7 +655,8 @@ void write_netcdf(const std::string& path, const FireResult& r, double dx, doubl
       int v = f.def_var(name, nct::FLOAT, {"y", "x"}, true);
       f.att_text(v, "units", units);
       f.att_text(v, "standard_name", stdname);
-      f.put_float(v, nan2);
+      const std::vector<float>& values = std::string(name) == "lat" ? grid.lat : grid.lon;
+      f.put_float(v, values.size() == ny * nx ? values : nan2);
     }
     std::vector<float> prob, inten;
     for (const auto& s : snaps) {
@@ -584,6 +760,73 @@ Json geojson_perimeters(const std::vector<Snapshot>& snaps, std::size_t ny, std:
   return fc;
 }
 
+IgnitionSchedule ignition_schedule(const SuiteConfig& config) {
+  // ``firefront.ignition_schedule``: row/col cells, lat/lon points projected on
+  // the local azimuthal-equidistant grid of metadata.center_lat/lon, times
+  // relative to the earliest ignition (the run start); outside points skipped.
+  IgnitionSchedule out;
+  if (!config.fire || config.fire->ignitions.empty()) return out;
+  const auto& points = config.fire->ignitions;
+  std::vector<std::optional<DateTime>> times;
+  std::optional<DateTime> origin;
+  for (const auto& p : points) {
+    std::optional<DateTime> t = p.time.empty() ? std::nullopt : parse_utc_datetime(p.time);
+    if (t && (!origin || t->utc_seconds_f() < origin->utc_seconds_f())) origin = t;
+    times.push_back(t);
+  }
+  std::optional<LocalAEQD> proj;
+  for (std::size_t i = 0; i < points.size(); ++i) {
+    const auto& p = points[i];
+    long row, col;
+    if (p.row && p.col) {
+      row = static_cast<long>(*p.row);
+      col = static_cast<long>(*p.col);
+    } else if (p.lat && p.lon) {
+      if (!proj) {
+        if (!config.has_metadata_center())
+          throw ConfigurationError("fire.ignitions with lat/lon need metadata.center_lat/center_lon to locate grid cells");
+        proj.emplace(config.center_lat(), config.center_lon());
+      }
+      auto [x, y] = proj->forward(*p.lon, *p.lat);
+      col = static_cast<long>(std::nearbyint((x - config.grid.x0) / config.grid.dx));
+      row = static_cast<long>(std::nearbyint((y - config.grid.y0) / config.grid.dy));
+    } else {
+      SPRTZ_LOG_WARN("SpritzFire: ignition without row/col or lat/lon ignored");
+      continue;
+    }
+    if (row < 0 || col < 0 || row >= config.grid.ny || col >= config.grid.nx) {
+      SPRTZ_LOG_WARN("SpritzFire: ignition at row=%ld col=%ld is outside the %lldx%lld grid; skipped", row, col,
+                     static_cast<long long>(config.grid.nx), static_cast<long long>(config.grid.ny));
+      continue;
+    }
+    double offset = (times[i] && origin) ? times[i]->utc_seconds_f() - origin->utc_seconds_f() : 0.0;
+    out.cells.emplace_back(row, col, offset);
+  }
+  if (origin) out.origin_iso = origin->iso_utc();
+  return out;
+}
+
+FireGridInfo fire_grid_info(const SuiteConfig& config) {
+  FireGridInfo g;
+  g.dx = config.grid.dx;
+  g.dy = config.grid.dy;
+  g.x0 = config.grid.x0;
+  g.y0 = config.grid.y0;
+  if (config.has_metadata_center()) {
+    LocalAEQD proj(config.center_lat(), config.center_lon());
+    const std::size_t ny = static_cast<std::size_t>(config.grid.ny), nx = static_cast<std::size_t>(config.grid.nx);
+    g.lat.resize(ny * nx);
+    g.lon.resize(ny * nx);
+    for (std::size_t r = 0; r < ny; ++r)
+      for (std::size_t c = 0; c < nx; ++c) {
+        auto [lon, lat] = proj.inverse(g.x0 + static_cast<double>(c) * g.dx, g.y0 + static_cast<double>(r) * g.dy);
+        g.lat[r * nx + c] = static_cast<float>(lat);
+        g.lon[r * nx + c] = static_cast<float>(lon);
+      }
+  }
+  return g;
+}
+
 Json run_workflow(const SuiteConfig& config, const std::string& output_dir, const std::string& interchange,
                   const std::string& gpu_backend, bool allow_mpi) {
   auto& par = Parallel::instance();
@@ -604,11 +847,16 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
   };
   Json result = Json::object();
   result.set("backend", "firefront");
+  if (std::fabs(config.grid.dy - config.grid.dx) > 1e-9)
+    SPRTZ_LOG_WARN("SpritzFire assumes square cells; using dx=%g m for dy=%g m", config.grid.dx, config.grid.dy);
+  const double cell_dx = config.grid.dx;
+  const IgnitionSchedule schedule = ignition_schedule(config);
+  const FireGridInfo grid_info = fire_grid_info(config);
   std::vector<float> ws(ny * nx, static_cast<float>(run_val("default_fire_wind_speed", 4.0)));
   std::vector<float> wd(ny * nx, static_cast<float>(run_val("default_fire_wind_dir_rad", 1.5707963267948966)));
   fs::path fire_path = out / (interchange == "netcdf" ? "firefront.nc" : "firefront.json");
   auto write_products = [&](const FireResult& r) {
-    if (interchange == "netcdf") write_netcdf(fire_path.string(), r, config.grid.dx, config.grid.dy, fire, "simulation start");
+    if (interchange == "netcdf") write_netcdf(fire_path.string(), r, grid_info, fire, schedule.origin_iso);
     else write_json_result(fire_path.string(), r);
     write_csv((out / "firefront.csv").string(), r);
     write_json_file((out / "fire_perimeter.geojson").string(), geojson_perimeters(r.snapshots, ny, nx, 0.5));
@@ -624,62 +872,97 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
     local.realizations = std::max(local_n, 1L);
     local.seed = fire.seed + rank;
     SPRTZ_LOG_INFO("SpritzFire: MPI rank %ld realizations [%ld, %ld) seed=%lld", rank, start, end, local.seed);
-    FireFront front(std::vector<float>(ny * nx, 0.0f), std::vector<std::int8_t>(ny * nx, 3), ny, nx, local, FIRE_DEFAULT_DX_M);
-    const std::size_t cells = ny * nx, nranks = static_cast<std::size_t>(size), me = static_cast<std::size_t>(rank);
-    std::vector<double> burn(static_cast<std::size_t>(total) * cells, 0.0), arr(burn.size(), 0.0);
+    FireFront front(std::vector<float>(ny * nx, 0.0f), std::vector<std::int8_t>(ny * nx, 3), ny, nx, local, cell_dx);
+    if (!schedule.cells.empty()) front.schedule_ignitions(schedule.cells);
+    const std::size_t cells = ny * nx, nranks = static_cast<std::size_t>(size);
     FireResult local_result;
-    if (local_n > 0) {
-      local_result = front.run(ws, wd, nullptr, 0.0, use_gpu);
-      for (std::size_t i = 0; i < static_cast<std::size_t>(local_n) * cells; ++i) {
-        burn[static_cast<std::size_t>(start) * cells + i] = front.burning()[i];
-        arr[static_cast<std::size_t>(start) * cells + i] = front.arrived()[i];
+    if (local_n > 0) local_result = front.run(ws, wd, nullptr, 0.0, use_gpu);
+    // Each rank ships only the bounding box of its burning cells (burning is
+    // monotone, so the final box covers every snapshot): outside it burning,
+    // snapshot probability and finite arrivals are all zero/absent.
+    // Payload: [local_n, r0, r1, c0, c1, n_snap, times..., burning, arrived,
+    // snapshot probabilities], each block row-major over the window.
+    std::vector<double> payload;
+    {
+      long r0 = 0, r1 = 0, c0 = 0, c1 = 0;
+      if (local_n > 0) {
+        const auto& b = front.burning();
+        long lo_r = static_cast<long>(ny), hi_r = -1, lo_c = static_cast<long>(nx), hi_c = -1;
+        for (std::size_t i = 0; i < static_cast<std::size_t>(local_n) * cells; ++i)
+          if (b[i]) {
+            const long rr = static_cast<long>((i % cells) / nx), cc = static_cast<long>(i % nx);
+            lo_r = std::min(lo_r, rr), hi_r = std::max(hi_r, rr), lo_c = std::min(lo_c, cc), hi_c = std::max(hi_c, cc);
+          }
+        if (hi_r >= 0) r0 = lo_r, r1 = hi_r + 1, c0 = lo_c, c1 = hi_c + 1;
       }
+      const std::size_t n_snap = local_n > 0 ? local_result.snapshots.size() : 0;
+      payload = {static_cast<double>(local_n), static_cast<double>(r0), static_cast<double>(r1), static_cast<double>(c0),
+                 static_cast<double>(c1), static_cast<double>(n_snap)};
+      for (std::size_t k = 0; k < n_snap; ++k) payload.push_back(local_result.snapshots[k].t);
+      auto window = [&](const auto& plane_values, std::size_t base) {
+        for (long rr = r0; rr < r1; ++rr)
+          for (long cc = c0; cc < c1; ++cc)
+            payload.push_back(static_cast<double>(plane_values[base + static_cast<std::size_t>(rr) * nx + static_cast<std::size_t>(cc)]));
+      };
+      for (long q = 0; q < local_n; ++q) window(front.burning(), static_cast<std::size_t>(q) * cells);
+      for (long q = 0; q < local_n; ++q) window(front.arrived(), static_cast<std::size_t>(q) * cells);
+      for (std::size_t k = 0; k < n_snap; ++k) window(local_result.snapshots[k].fire_probability, 0);
     }
-    par.allreduce_sum(burn);
-    par.allreduce_sum(arr);
-    // Snapshot exchange: one slot per rank (count, times, probabilities), so
-    // rank 0 can sum in rank order like the Python reduction.
-    std::vector<double> n_slots(nranks, 0.0), count_slots(nranks, 0.0);
-    n_slots[me] = static_cast<double>(local_n);
-    count_slots[me] = local_n > 0 ? static_cast<double>(local_result.snapshots.size()) : 0.0;
-    par.allreduce_sum(n_slots);
-    par.allreduce_sum(count_slots);
-    std::size_t n_snap = 0;
-    for (std::size_t r = 0; r < nranks; ++r) n_snap = std::max(n_snap, static_cast<std::size_t>(count_slots[r]));
-    std::vector<double> times(nranks * n_snap, 0.0), probs(nranks * n_snap * cells, 0.0);
-    if (local_n > 0)
-      for (std::size_t k = 0; k < local_result.snapshots.size(); ++k) {
-        times[me * n_snap + k] = local_result.snapshots[k].t;
-        for (std::size_t c = 0; c < cells; ++c) probs[(me * n_snap + k) * cells + c] = local_result.snapshots[k].fire_probability[c];
-      }
-    par.allreduce_sum(times);
-    par.allreduce_sum(probs);
+    constexpr int FIRE_MPI_TAG = 7101;
+    if (!par.is_root()) par.send(payload, 0, FIRE_MPI_TAG);
     if (par.is_root()) {
+      std::vector<std::vector<double>> parts(nranks);
+      parts[0] = std::move(payload);
+      for (std::size_t q = 1; q < nranks; ++q) par.recv(parts[q], static_cast<int>(q), FIRE_MPI_TAG);
+      struct Part {
+        long n, r0, r1, c0, c1;
+        std::size_t n_snap, wsize;
+        const double *times, *burn, *arr, *probs;
+      };
+      std::vector<Part> meta(nranks);
+      for (std::size_t q = 0; q < nranks; ++q) {
+        const double* p = parts[q].data();
+        Part m{static_cast<long>(p[0]), static_cast<long>(p[1]), static_cast<long>(p[2]), static_cast<long>(p[3]), static_cast<long>(p[4]),
+               static_cast<std::size_t>(p[5]), 0, nullptr, nullptr, nullptr, nullptr};
+        m.wsize = static_cast<std::size_t>((m.r1 - m.r0) * (m.c1 - m.c0));
+        m.times = p + 6;
+        m.burn = m.times + m.n_snap;
+        m.arr = m.burn + static_cast<std::size_t>(m.n) * m.wsize;
+        m.probs = m.arr + static_cast<std::size_t>(m.n) * m.wsize;
+        meta[q] = m;
+      }
       FireResult r;
       r.ny = ny;
       r.nx = nx;
+      r.intensity = local_result.intensity;  // deterministic: identical on every rank
+      // Ensemble statistics in global realization order (rank order, then the
+      // rank's realizations), exactly as the serial per-cell loops.
+      std::vector<double> count(cells, 0.0);
+      std::vector<float> tot(cells, 0.0f);
+      std::vector<long long> finite(cells, 0);
+      for (const Part& m : meta)
+        for (long q = 0; q < m.n; ++q)
+          for (long rr = m.r0; rr < m.r1; ++rr)
+            for (long cc = m.c0; cc < m.c1; ++cc) {
+              const std::size_t w = static_cast<std::size_t>(q) * m.wsize + static_cast<std::size_t>((rr - m.r0) * (m.c1 - m.c0) + (cc - m.c0));
+              const std::size_t c = static_cast<std::size_t>(rr) * nx + static_cast<std::size_t>(cc);
+              count[c] += m.burn[w];
+              const float a = static_cast<float>(m.arr[w]);
+              if (std::isfinite(a)) tot[c] += a, ++finite[c];
+            }
       r.fire_probability.assign(cells, 0.0f);
       r.arrival_time.assign(cells, 0.0f);
-      r.intensity = local_result.intensity;  // deterministic: identical on every rank
       for (std::size_t c = 0; c < cells; ++c) {
-        double count = 0;
-        float tot = 0.0f;
-        long long finite = 0;
-        for (long q = 0; q < total; ++q) {
-          count += burn[static_cast<std::size_t>(q) * cells + c];
-          float a = static_cast<float>(arr[static_cast<std::size_t>(q) * cells + c]);
-          if (std::isfinite(a)) tot += a, ++finite;
-        }
-        r.fire_probability[c] = static_cast<float>(count / static_cast<double>(total));
-        r.arrival_time[c] = finite ? static_cast<float>(static_cast<double>(tot) / static_cast<double>(finite)) : std::nanf("");
+        r.fire_probability[c] = static_cast<float>(count[c] / static_cast<double>(total));
+        r.arrival_time[c] = finite[c] ? static_cast<float>(static_cast<double>(tot[c]) / static_cast<double>(finite[c])) : std::nanf("");
       }
       // combine_snapshots: identical times on all contributing ranks, else rank 0 only.
       bool same_times = true;
       for (std::size_t q = 1; q < nranks; ++q) {
-        if (n_slots[q] <= 0) continue;
-        if (static_cast<std::size_t>(count_slots[q]) != local_result.snapshots.size()) same_times = false;
+        if (meta[q].n <= 0) continue;
+        if (meta[q].n_snap != local_result.snapshots.size()) same_times = false;
         for (std::size_t k = 0; same_times && k < local_result.snapshots.size(); ++k)
-          if (times[q * n_snap + k] != times[k]) same_times = false;
+          if (meta[q].times[k] != meta[0].times[k]) same_times = false;
       }
       if (!same_times) {
         SPRTZ_LOG_WARN("SpritzFire MPI: snapshot times differ between ranks; using rank 0 snapshots only");
@@ -689,15 +972,19 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
           Snapshot snap;
           snap.t = local_result.snapshots[k].t;
           snap.intensity = local_result.snapshots[k].intensity;
-          snap.fire_probability.assign(cells, 0.0f);
-          for (std::size_t c = 0; c < cells; ++c) {
-            double weighted = 0.0;
-            for (std::size_t q = 0; q < nranks; ++q) {
-              if (n_slots[q] <= 0) continue;
-              weighted += n_slots[q] * probs[(q * n_snap + k) * cells + c];
-            }
-            snap.fire_probability[c] = static_cast<float>(weighted / static_cast<double>(total));
+          // Realization-weighted mean in rank order; ranks contribute exact
+          // zeros outside their window, which leave the double sum unchanged.
+          std::vector<double> weighted(cells, 0.0);
+          for (const Part& m : meta) {
+            if (m.n <= 0) continue;
+            const double* pk = m.probs + k * m.wsize;
+            for (long rr = m.r0; rr < m.r1; ++rr)
+              for (long cc = m.c0; cc < m.c1; ++cc)
+                weighted[static_cast<std::size_t>(rr) * nx + static_cast<std::size_t>(cc)] +=
+                    static_cast<double>(m.n) * pk[static_cast<std::size_t>((rr - m.r0) * (m.c1 - m.c0) + (cc - m.c0))];
           }
+          snap.fire_probability.assign(cells, 0.0f);
+          for (std::size_t c = 0; c < cells; ++c) snap.fire_probability[c] = static_cast<float>(weighted[c] / static_cast<double>(total));
           r.snapshots.push_back(std::move(snap));
         }
       }
@@ -710,7 +997,8 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
     result.set("parallel", "mpi");
     return result;
   }
-  FireFront front(std::vector<float>(ny * nx, 0.0f), std::vector<std::int8_t>(ny * nx, 3), ny, nx, fire, FIRE_DEFAULT_DX_M);
+  FireFront front(std::vector<float>(ny * nx, 0.0f), std::vector<std::int8_t>(ny * nx, 3), ny, nx, fire, cell_dx);
+  if (!schedule.cells.empty()) front.schedule_ignitions(schedule.cells);
   FireResult r = front.run(ws, wd, nullptr, 0.0, use_gpu);
   if (par.is_root()) write_products(r);
   par.barrier();
