@@ -21,7 +21,9 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -62,6 +64,25 @@ class MapWriter {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Parallel read of chunked, compressed input variables (WRF files).
+//
+// Step 1 (serial, ``library_lock`` held): open ``path`` read-only with HDF5
+// and fetch every stored chunk of each listed dataset with H5Dread_chunk,
+// i.e. the compressed bytes without running the filter pipeline.
+// Step 2 (OpenMP team, lock released): inflate, unshuffle and convert every
+// chunk of every variable to float64 and scatter it into the row-major
+// array.  The values are those the HDF5 filters and nc_get_var_double give.
+// Only datasets with a native-order integer or IEEE float type, a chunked
+// layout, a [shuffle] + [deflate] pipeline and all chunks allocated are
+// returned; the caller reads the others through NetCDF-C.
+std::map<std::string, std::vector<double>> read_variables(const std::string& path, const std::vector<std::string>& names,
+                                                          std::recursive_mutex& library_lock);
+
+// Decode one stored chunk (inverse of encode_chunk); ``n_bytes`` is the
+// decoded chunk size.  Returns an empty vector on errors.  Exposed for tests.
+std::vector<unsigned char> decode_chunk(const unsigned char* stored, std::size_t stored_bytes, std::size_t n_bytes,
+                                        std::size_t element_size, bool shuffle, bool deflate);
 
 // Encode one chunk exactly as the HDF5 shuffle (optional) and deflate
 // filters do; exposed for unit tests.  ``level`` < 0 disables deflate.

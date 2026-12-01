@@ -132,6 +132,12 @@ as a millimeters-per-hour screening rate, or all increments when all times are
 preserved. SpritzMet downscales the precipitation field using the same
 local-grid transform as the wind field.
 
+In the C++ implementation (`sprtzpp spritzmet-wrf`) the frames of a batch are
+read concurrently: the compressed chunks of the gridded WRF variables are
+fetched with HDF5 direct chunk reads under one library lock and inflated on
+the OpenMP team (`NcFile::prefetch`). The values equal those of an ordinary
+NetCDF read, so products are unchanged; see [sprtzpp.md](sprtzpp.md).
+
 SpritzWRF reads 2 m thermodynamic fields when available. `T2`/`TEMP2` are
 converted to Celsius when stored in Kelvin. `RH2` values larger than 1.5 are
 interpreted as percent and converted to a 0-1 rate. If `RH2` is missing but

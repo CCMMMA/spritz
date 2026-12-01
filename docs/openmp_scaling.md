@@ -12,7 +12,11 @@ Slurm compute node:
 
 Each model runs with 1, 2, 4 and 8 OpenMP threads, one thread per physical
 core. The page explains what limited the speed-up, how the parallel
-implementation was changed, and how much each change gained. Every
+implementation was changed, and how much each change gained. Two rounds of
+work are reported: the first kept every random stream sequential; the second
+([Order-independent random streams and concurrent WRF reads](#order-independent-random-streams-and-concurrent-wrf-reads))
+adds opt-in parallel random streams for the particle and fire models and
+reads WRF frames concurrently. Every
 multi-threaded product is compared with the single-threaded one, and every
 optimised product is compared with the product of the unmodified code. All
 of them are identical. The results describe computational performance only
@@ -30,7 +34,10 @@ and say nothing about the scientific skill of the models.
 | Parity | `tools/sprtzpp_compare.py` (`rtol = atol = 1e-9`) between N-thread and 1-thread products, and between optimised and baseline 1-thread products |
 
 Slurm on this host does not bind tasks to CPUs (`TaskPlugin=task/none`), so
-OpenMP does the pinning. Each listed core runs exactly one thread, and with
+OpenMP does the pinning. The second round also confines each benchmark to an
+explicit core mask (`taskset -c`) of eight cores that no foreign process is
+using; libgomp builds `cores(N)` from that mask, so thread i runs on the i-th
+core of the mask. Each listed core runs exactly one thread, and with
 SMT disabled every thread has a physical core of its own.
 Rainbow is shared, and other users can start processes outside Slurm.
 The batch script therefore waits until no foreign process uses more than
@@ -47,9 +54,15 @@ The workloads are set by `tools/sprtzpp_openmp_scaling.py`:
 | `spritzmet` | `sprtzpp spritzmet-wrf` | Use case 03 domain: 601 × 351 cells at 100 m, 55 levels, advanced physics, 80 mass-consistency iterations, 4 hourly meteo@uniparthenope WRF d03 frames from `20240619Z1000` |
 | `particles` | `sprtzpp run --backend particles` | Use case 02: 401 × 401 cells, 35 levels, 24 hourly outputs, 500 000 particles per output |
 | `gaussian` | `sprtzpp run --backend gaussian` | Use case 02 grid as above, dense NetCDF-CF concentration, dry and wet deposition fields |
-| `spritzfire` | `sprtzpp run --backend firefront` | `examples/wildfire_scenario.json` scaled to 801 × 801 cells, 128 realizations, 12 h, default NumPy-compatible sequential random stream |
+| `spritzfire` | `sprtzpp run --backend firefront` | `examples/wildfire_scenario.json` scaled to 801 × 801 cells, 128 realizations, 12 h |
 
-## Results
+`--rng-mode` selects the random streams of the particle and fire workloads:
+`numpy` (the NumPy-compatible sequential streams, the default of both models)
+or `parallel` (`run.particle_rng_mode = "parallel"` and
+`fire.rng_mode = "parallel"`, the default of the tool). The first round used
+the sequential streams throughout.
+
+## Results of the first round (sequential random streams)
 
 Median wall-clock seconds, speed-up `S(N) = T(1) / T(N)` and efficiency
 `E(N) = S(N) / N`. Both rows were measured in the same Slurm job on a quiet
@@ -83,7 +96,102 @@ After that, the remaining serial phases are a few tenths of a second each and
 most of them are bound by the random streams, so further rounds would gain
 little.
 
-## Where the time went
+## Order-independent random streams and concurrent WRF reads
+
+The first round left three serial phases: the sequential random streams of
+the particle and fire models and the WRF read of SpritzMet. The second round
+removed them.
+
+1. **Particle block streams** (`run.particle_rng_mode = "parallel"`). The
+   particles of each source and output are cut into fixed blocks of
+   `run.particle_rng_block_size` particles (default 4096). Block b draws from
+   its own NumPy `Generator(PCG64(SeedSequence(seed, spawn_key=(b,))))`
+   (Salmon et al., 2011; L'Ecuyer et al., 2017), first the initial
+   travel/height/spread values and then the three displacements of every
+   step. Block boundaries depend only on the particle count, so a block is
+   drawn and advected by one OpenMP thread, start to finish, and the result
+   does not depend on the thread count. The Python reference draws the same
+   blocks in the same order, so Python and C++ products are identical. The
+   mode changes the random numbers (the results are statistically equivalent
+   to the sequential stream), so it is opt-in and recorded in the NetCDF
+   global attributes `particle_rng_mode` and `particle_rng_block_size`.
+2. **Fire sweep by rows.** `fire.rng_mode = "parallel"` (counter-based draws,
+   already available) now sweeps the burning window by rows: each thread
+   owns whole rows and keeps the per-cell maximum rate of spread in place, so
+   the per-realization buffer that was allocated, zeroed and reduced at every
+   step is gone. The slope tables and the latitude/longitude grid of the fire
+   domain are built in parallel. Results are unchanged.
+3. **Concurrent WRF reads.** The frames of a SpritzMet batch load on
+   concurrent threads. NetCDF-C and HDF5 are not thread-safe, so every
+   library call takes one process-wide lock. The large WRF variables are
+   prefetched under that lock as raw compressed chunks
+   (`H5Dread_chunk`), and the team then inflates, unshuffles and converts
+   them to double outside the lock. The decoded values are the values
+   NetCDF-C returns (same filters, same scale/offset handling), so the
+   products are byte-identical. Variables with other filters or layouts use
+   the ordinary NetCDF-C path.
+4. **Fewer copies.** Frame fields are moved, not copied, into the batch, the
+   4-D product arrays are assembled with parallel block copies, and fire
+   snapshots are moved into the result and concatenated in parallel.
+
+All four models were measured in one Slurm job on a quiet node (no foreign
+process used more than half a core) with cores 0–7 as the core mask:
+the previous code (commit `61cc868`), the new code with sequential NumPy
+streams, and the new code with parallel streams. Median of 3 runs, seconds:
+
+| Model | Code | 1 | 2 | 4 | 8 | S(8) | E(8) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SpritzMet (WRF) | previous | 30.09 | 16.55 | 9.93 | 6.83 | 4.40 | 0.55 |
+| SpritzMet (WRF) | new | 29.44 | 15.61 | 8.85 | **5.75** | **5.12** | 0.64 |
+| Spritz particles | previous | 18.24 | 10.11 | 6.06 | 5.26 | 3.47 | 0.43 |
+| Spritz particles | new, NumPy streams | 17.60 | 9.54 | 5.52 | 4.77 | 3.69 | 0.46 |
+| Spritz particles | new, parallel streams | 17.60 | 9.37 | 5.16 | **3.26** | **5.40** | 0.68 |
+| Spritz Gaussian | previous | 20.23 | 10.45 | 6.09 | 3.81 | 5.31 | 0.66 |
+| Spritz Gaussian | new | 20.27 | 10.44 | 6.09 | 3.81 | 5.31 | 0.66 |
+| SpritzFire | previous | 4.35 | 2.75 | 1.96 | 1.61 | 2.71 | 0.34 |
+| SpritzFire | new, NumPy streams | 4.23 | 2.55 | 1.72 | 1.37 | 3.09 | 0.39 |
+| SpritzFire | new, parallel streams | 3.21 | 2.02 | 1.43 | **1.24** | 2.59 | 0.32 |
+
+SpritzMet and Gaussian have no random streams, so the "new" rows use the
+parallel setting without effect. Parity is `ok` for every N > 1: each
+multi-threaded product equals the 1-thread product, also with parallel
+streams. The new code with sequential streams (and SpritzMet and Gaussian)
+gives products identical to the previous code (`max_abs = 0` for every
+file), and `tests/test_sprtzpp_parity.py` passes on Rainbow, so the parallel
+particle streams are bit-identical between Python and C++ on Linux.
+
+![Speed-up: previous code, new code with NumPy and parallel streams](assets/openmp_scaling/rainbow_rng_speedup.png)
+
+![Parallel efficiency: previous code, new code with NumPy and parallel streams](assets/openmp_scaling/rainbow_rng_efficiency.png)
+
+At 8 threads the parallel particle streams cut the run from 5.26 s to
+3.26 s (1.6× faster) and raise the speed-up from 3.47 to 5.40: advection
+falls from 2.66 s to 1.37 s, because no thread waits for a sequential draw.
+SpritzMet gains 1.19× at 8 threads: the read of 4 frames falls from
+0.95 s to 0.34 s and the product write from 3.41 s to 3.07 s. The SpritzFire parallel mode is
+the fastest at every thread count (1.24 s against 1.61 s at 8 threads), but
+its speed-up is lower: the row sweep also made the single-threaded run 26 %
+faster (3.21 s against 4.35 s), and about 0.4 s of the 8-thread wall time is
+process start, configuration and meteorology setup that does not scale. The
+Gaussian model was not changed in this round.
+
+Per-phase profiles of the new code, 1 → 8 threads (seconds):
+
+| Model | Phase | Previous code | New code |
+| --- | --- | ---: | ---: |
+| SpritzMet | WRF read, 4 frames (wall) | 0.96 → 0.95 | 0.91 → 0.34 |
+| SpritzMet | product write | 18.31 → 3.41 | 17.90 → 3.07 |
+| Particles (parallel streams) | advection | 10.30 → 2.66 | 10.19 → 1.37 |
+| Particles (parallel streams) | release | in advection | 0.31 → 0.07 |
+| SpritzFire (parallel streams) | CA sweep | 2.29 → 0.48 | 1.58 → 0.32 |
+| SpritzFire | product write | 0.65 → 0.25 | 0.57 → 0.20 |
+
+The remaining serial work at 8 threads is the NetCDF definition and the
+small variables (SpritzMet), the tally and dense output of each step
+(about 1.4 s for particles), and process start-up plus the ordered commit of the fire
+transitions.
+
+## Where the time went (first round)
 
 `--verbose` makes sprtzpp log the wall-clock time of every model phase
 (`include/sprtzpp/profile.hpp`), for example
@@ -113,7 +221,7 @@ its speed-up near 5 on this workload. The particle model is capped by its
 sequential random stream: at 8 threads, advection takes about as long as one
 thread needs to draw the displacements.
 
-## Optimisations
+## Optimisations (first round)
 
 All changes keep the arithmetic of every cell and the order of every
 reduction and random draw. Products are therefore bit-identical for any
@@ -214,7 +322,7 @@ cmake --build build/sprtzpp -j
 ```
 
 ```bash
-srun -N1 -c 8 --exclusive python tools/sprtzpp_openmp_scaling.py --sprtzpp build/sprtzpp/sprtzpp --threads 1,2,4,8 --repeat 3 --output-dir data/output/openmp_scaling/final --label rainbow-final --plot
+srun -N1 -c 8 --exclusive taskset -c 0-7 python tools/sprtzpp_openmp_scaling.py --sprtzpp build/sprtzpp/sprtzpp --threads 1,2,4,8 --repeat 3 --rng-mode parallel --output-dir data/output/openmp_scaling/rng-parallel --label rainbow-parallel-rng --plot
 ```
 
 The tool writes `scaling.csv`, `scaling.json`, `scaling.md`, the two charts
@@ -224,7 +332,7 @@ series, so the benchmark runs offline. Charts that compare several runs come
 from `report` mode:
 
 ```bash
-python tools/sprtzpp_openmp_scaling.py report data/output/openmp_scaling/baseline/scaling.csv data/output/openmp_scaling/final/scaling.csv --output docs/assets/openmp_scaling/rainbow
+python tools/sprtzpp_openmp_scaling.py report docs/assets/data/openmp_scaling_rainbow_previous.csv docs/assets/data/openmp_scaling_rainbow_rng_numpy.csv docs/assets/data/openmp_scaling_rainbow_rng_parallel.csv --output docs/assets/openmp_scaling/rainbow_rng --title "sprtzpp OpenMP, Rainbow"
 ```
 
 A batch script for the full measurement:
@@ -240,9 +348,14 @@ A batch script for the full measurement:
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export PYTHONPATH="$PWD/src" MPLBACKEND=Agg
-python tools/sprtzpp_openmp_scaling.py --sprtzpp build/sprtzpp/sprtzpp --threads 1,2,4,8 --repeat 3 \
-  --output-dir data/output/openmp_scaling/final --label "$(hostname -s)" --plot
-for f in data/output/openmp_scaling/final/*_omp[18]_r0.log; do grep phase "$f"; done
+# One thread per core of an explicit mask; the tool sets OMP_PROC_BIND=close
+# and OMP_PLACES=cores(N), which libgomp builds from this mask.
+CORES=0-7
+for mode in parallel numpy; do
+  taskset -c "$CORES" python tools/sprtzpp_openmp_scaling.py --sprtzpp build/sprtzpp/sprtzpp --threads 1,2,4,8 --repeat 3 \
+    --rng-mode "$mode" --output-dir "data/output/openmp_scaling/rng-$mode" --label "$(hostname -s)-$mode" --plot
+done
+for f in data/output/openmp_scaling/rng-*/*_omp[18]_r0.log; do grep phase "$f"; done
 ```
 
 The data behind this page is in `docs/assets/data/openmp_scaling_*.csv`.
@@ -252,13 +365,17 @@ The data behind this page is in `docs/assets/data/openmp_scaling_*.csv`.
 - Strong scaling on one node with fixed problem sizes. Larger grids, more
   particles or more realizations raise the parallel fraction (Gustafson,
   1988).
-- Sequential random streams stay serial so that results stay bit-identical
-  with the Python reference: the particle displacements and the SpritzFire
-  realization draws. They are overlapped with parallel work, but they set the
-  floor of the particle model at 8 threads. `fire.rng_mode = "parallel"`
-  removes it for SpritzFire, at the cost of different (documented) results.
-- WRF files are read serially (NetCDF-C/HDF5 is not thread-safe), and the
-  NetCDF definition step and small variables are written by one thread.
+- The default random streams of the particle and fire models stay sequential
+  and NumPy-compatible, so default results do not change. They are
+  overlapped with parallel work but set the floor of the particle model at
+  8 threads. The opt-in `run.particle_rng_mode = "parallel"` and
+  `fire.rng_mode = "parallel"` remove that floor; they give different,
+  statistically equivalent results, recorded in the NetCDF metadata,
+  identical for every thread count and between Python and C++.
+- WRF library calls are serialised by one lock (NetCDF-C/HDF5 is not
+  thread-safe); only the chunk decoding of large shuffle/deflate variables
+  runs in parallel. The NetCDF definition step and small variables are
+  written by one thread.
 - Checkpoint appends of `spritzmet-wrf` still compress through NetCDF-C on
   one thread.
 - Parallel compression needs the HDF5 library that NetCDF-C uses, at version
@@ -281,6 +398,8 @@ The data behind this page is in `docs/assets/data/openmp_scaling_*.csv`.
 ## References
 
 - Amdahl, G. M. (1967). Validity of the single processor approach to achieving large scale computing capabilities. Proceedings of the AFIPS Spring Joint Computer Conference, 30, 483-485.
+- L'Ecuyer, P., Munger, D., Oreshkin, B., and Simard, R. (2017). Random numbers for parallel computers: requirements and methods, with emphasis on GPUs. Mathematics and Computers in Simulation, 135, 3-17.
+- Salmon, J. K., Moraes, M. A., Dror, R. O., and Shaw, D. E. (2011). Parallel random numbers: as easy as 1, 2, 3. Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis (SC11), 16:1-16:12.
 - Gustafson, J. L. (1988). Reevaluating Amdahl's law. Communications of the ACM, 31(5), 532-533.
 - Dagum, L., and Menon, R. (1998). OpenMP: an industry-standard API for shared-memory programming. IEEE Computational Science and Engineering, 5(1), 46-55.
 - Rew, R., and Davis, G. (1990). NetCDF: an interface for scientific data access. IEEE Computer Graphics and Applications, 10(4), 76-82.

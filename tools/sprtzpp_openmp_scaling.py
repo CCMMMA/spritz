@@ -12,13 +12,19 @@ counts, one thread pinned per physical core (``OMP_PROC_BIND=close``,
   series is written so the benchmark stays offline.
 * ``particles``  -- Spritz Lagrangian particle backend (``sprtzpp run
   --backend particles``) on the use case 02 configuration (401 x 401 x 35
-  levels, 24 hourly outputs, 500 000 particles per output).
+  levels, 24 hourly outputs, 500 000 particles per output) with
+  ``run.particle_rng_mode`` from ``--rng-mode``.
 * ``gaussian``   -- Spritz Gaussian puff model (``sprtzpp run --backend
   gaussian``) on the same use case 02 configuration.
 * ``spritzfire`` -- SpritzFire cellular-automaton ensemble (``sprtzpp run
   --backend firefront``) on ``examples/wildfire_scenario.json`` scaled to
-  801 x 801 cells, 128 realizations and 12 h with the default (NumPy
-  compatible, sequential) random stream.
+  801 x 801 cells, 128 realizations and 12 h with ``fire.rng_mode`` from
+  ``--rng-mode``.
+
+``--rng-mode parallel`` (default) uses the order-independent random streams
+of both stochastic models (spawned per-block particle streams, counter-based
+SpritzFire draws), so no model has a serial random stream; ``--rng-mode
+numpy`` measures the sequential NumPy-compatible streams instead.
 
 Every product of an ``N``-thread run is compared with the 1-thread product
 (``tools/sprtzpp_compare.py``, ``rtol = atol = 1e-9``): OpenMP must not change
@@ -118,6 +124,7 @@ def prepare_inputs(args: argparse.Namespace, root: Path) -> dict[str, list[str]]
         )
         cfg = json.loads(uc02.read_text(encoding="utf-8"))
         cfg["run"]["particles"] = int(args.particles)
+        cfg["run"]["particle_rng_mode"] = args.rng_mode
         uc02.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         commands["particles"] = ["run", str(uc02), "--backend", "particles", "--output-interval", "3600"]
         commands["gaussian"] = ["run", str(uc02), "--backend", "gaussian", "--output-interval", "3600"]
@@ -135,11 +142,11 @@ def prepare_inputs(args: argparse.Namespace, root: Path) -> dict[str, list[str]]
         commands["spritzmet"] = ["spritzmet-wrf", "--date", start.strftime(DATETIME_FORMAT), "--hours", str(args.wrf_hours),
                                  "--download-dir", str(wrf_dir), *UC03_GRID, *UC03_PHYSICS]
     if "spritzfire" in args.models:
-        # Step 3: scaled SpritzFire scenario with the sequential (thread-count independent) RNG stream.
+        # Step 3: scaled SpritzFire scenario; both RNG modes are thread-count independent.
         from sprtz_fire_benchmark import write_scenario  # noqa: PLC0415
 
         fire = inputs / "fire.json"
-        write_scenario(fire, args.fire_nx, args.fire_realizations, args.fire_hours, "numpy")
+        write_scenario(fire, args.fire_nx, args.fire_realizations, args.fire_hours, args.rng_mode)
         commands["spritzfire"] = ["run", str(fire), "--backend", "firefront"]
     return commands
 
@@ -190,7 +197,7 @@ def check_parity(run: Run, reference: Path, candidate: Path) -> None:
                 LOGGER.error("parity %s threads=%d: %s", run.model, run.threads, r)
 
 
-def write_tables(runs: list[Run], root: Path, label: str) -> Path:
+def write_tables(runs: list[Run], root: Path, label: str, rng_mode: str = "parallel") -> Path:
     base = {r.model: r.median for r in runs if r.threads == 1}
     rows = []
     for r in runs:
@@ -205,7 +212,7 @@ def write_tables(runs: list[Run], root: Path, label: str) -> Path:
         writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    meta = {"host": label, "platform": platform.platform(), "cpu_count": os.cpu_count(), "runs": [asdict(r) for r in runs], "rows": rows}
+    meta = {"host": label, "platform": platform.platform(), "cpu_count": os.cpu_count(), "rng_mode": rng_mode, "runs": [asdict(r) for r in runs], "rows": rows}
     (root / "scaling.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -218,8 +225,15 @@ def _read_rows(paths: list[Path]) -> list[dict[str, str]]:
     return rows
 
 
+# Fixed colour per model (categorical slots in fixed order, never cycled) and
+# a line style per run label, so a model keeps its colour across runs.
+MODEL_COLORS = {"spritzmet": "#2a78d6", "particles": "#eb6834", "gaussian": "#1baf7a", "spritzfire": "#eda100"}
+MODEL_NAMES = {"spritzmet": "SpritzMet (WRF)", "particles": "Spritz particles", "gaussian": "Spritz Gaussian", "spritzfire": "SpritzFire"}
+HOST_STYLES = ("-", "--", ":", "-.")
+
+
 def plot(rows: list[dict[str, str]], prefix: Path, title: str) -> list[Path]:
-    """Speed-up and efficiency charts, one line per model (and host)."""
+    """Speed-up and efficiency charts: colour = model, line style = run label (host)."""
     try:
         import matplotlib  # noqa: PLC0415
 
@@ -228,36 +242,49 @@ def plot(rows: list[dict[str, str]], prefix: Path, title: str) -> list[Path]:
     except ImportError:
         LOGGER.warning("matplotlib not installed; skipping charts")
         return []
-    series: dict[str, list[tuple[int, float, float]]] = {}
+    hosts = list(dict.fromkeys(r["host"] for r in rows))
+    # The last label is the newest run: solid; earlier labels get dashes.
+    style = {h: HOST_STYLES[(len(hosts) - 1 - i) % len(HOST_STYLES)] for i, h in enumerate(hosts)}
+    series: dict[tuple[str, str], list[tuple[int, float, float]]] = {}
     for r in rows:
-        key = r["model"] if len({x["host"] for x in rows}) == 1 else f"{r['model']} ({r['host']})"
         if r["speedup"] in ("", "nan"):
             continue
-        series.setdefault(key, []).append((int(r["threads"]), float(r["speedup"]), float(r["efficiency"])))
+        series.setdefault((r["model"], r["host"]), []).append((int(r["threads"]), float(r["speedup"]), float(r["efficiency"])))
     threads = sorted({int(r["threads"]) for r in rows})
+    models = [m for m in MODELS if any(k[0] == m for k in series)] + sorted({k[0] for k in series} - set(MODELS))
     written = []
     for kind, idx, ylabel in (("speedup", 1, "speed-up  T(1) / T(N)"), ("efficiency", 2, "parallel efficiency  S(N) / N")):
-        fig, ax = plt.subplots(figsize=(6.4, 4.4), dpi=150)
+        fig, ax = plt.subplots(figsize=(6.8, 4.6), dpi=150)
         if kind == "speedup":
-            ax.plot(threads, threads, color="0.6", linestyle="--", linewidth=1, label="ideal")
+            ax.plot(threads, threads, color="#a3a29d", linestyle=(0, (2, 2)), linewidth=1, label="ideal")
         else:
-            ax.axhline(1.0, color="0.6", linestyle="--", linewidth=1, label="ideal")
-        for key, pts in sorted(series.items()):
-            pts.sort()
-            ax.plot([p[0] for p in pts], [p[idx] for p in pts], marker="o", linewidth=1.8, label=key)
+            ax.axhline(1.0, color="#a3a29d", linestyle=(0, (2, 2)), linewidth=1, label="ideal")
+        for model in models:
+            for host in hosts:
+                pts = sorted(series.get((model, host), []))
+                if not pts:
+                    continue
+                label = MODEL_NAMES.get(model, model) + ("" if len(hosts) == 1 else f" ({host})")
+                ax.plot([p[0] for p in pts], [p[idx] for p in pts], color=MODEL_COLORS.get(model, "#52514e"), linestyle=style[host],
+                        marker="o", markersize=5, linewidth=2, label=label)
         ax.set_xscale("log", base=2)
         ax.set_xticks(threads)
         ax.set_xticklabels([str(t) for t in threads])
-        ax.set_xlabel("OpenMP threads (one per core)")
-        ax.set_ylabel(ylabel)
-        if kind == "efficiency":
-            ax.set_ylim(0, 1.1)
-        ax.grid(True, alpha=0.3)
-        ax.set_title(f"{title}: {kind}")
-        ax.legend(fontsize=8)
+        ax.set_xlabel("OpenMP threads (one per core)", color="#52514e")
+        ax.set_ylabel(ylabel, color="#52514e")
+        ax.set_ylim(0, 1.1 if kind == "efficiency" else max(threads) * 1.05)
+        ax.grid(True, color="#e6e5e0", linewidth=0.8)
+        ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color("#a3a29d")
+        ax.tick_params(colors="#52514e")
+        ax.set_title(f"{title}: {kind.replace('speedup', 'speed-up')}", color="#0b0b0b", fontsize=11)
+        ax.legend(fontsize=7, frameon=False, loc="upper left" if kind == "speedup" else "lower left")
         fig.tight_layout()
         path = Path(f"{prefix}_{kind}.png")
-        fig.savefig(path)
+        fig.savefig(path, facecolor="#fcfcfb")
         plt.close(fig)
         written.append(path)
     return written
@@ -299,6 +326,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fire-nx", type=int, default=801)
     parser.add_argument("--fire-realizations", type=int, default=128)
     parser.add_argument("--fire-hours", type=float, default=12.0)
+    parser.add_argument("--rng-mode", choices=("parallel", "numpy"), default="parallel",
+                        help="particle and SpritzFire random streams: order-independent (parallel) or sequential NumPy-compatible")
     parser.add_argument("--label", default=platform.node().split(".")[0])
     parser.add_argument("--keep-products", action="store_true", help="keep every product (default: only 1-thread products)")
     parser.add_argument("--plot", action="store_true")
@@ -313,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
     root = args.output_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
     binary = args.sprtzpp.resolve()
-    LOGGER.info("host %s, %s cpus, sprtzpp %s, threads %s", args.label, os.cpu_count(), binary, threads)
+    LOGGER.info("host %s, %s cpus, sprtzpp %s, threads %s, rng_mode %s", args.label, os.cpu_count(), binary, threads, args.rng_mode)
     commands = prepare_inputs(args, root)
     runs: list[Run] = []
     for model in args.models:
@@ -327,7 +356,7 @@ def main(argv: list[str] | None = None) -> int:
                 check_parity(run, reference, out)
                 if not args.keep_products:
                     shutil.rmtree(out, ignore_errors=True)
-    csv_path = write_tables(runs, root, args.label)
+    csv_path = write_tables(runs, root, args.label, args.rng_mode)
     rows = _read_rows([csv_path])
     (root / "scaling.md").write_text(markdown(rows), encoding="utf-8")
     LOGGER.info("table:\n%s", markdown(rows))

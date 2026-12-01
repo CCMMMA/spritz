@@ -175,9 +175,31 @@ void with_vertical_levels(spritzwrf::WRFField& wrf, const std::optional<std::vec
     md.set("vertical_level_expansion", "single_near_surface_level_repeated");
 }
 
-void concat(Field& a, const Field& b) {
-  a.data.insert(a.data.end(), b.data.begin(), b.data.end());
-  a.shape[0] += b.shape[0];
+// Concatenate fields along time: the destination is sized once and the
+// values are copied in parallel blocks (a plain copy, so values are those of
+// a serial insert).
+void concat_all(Field& out, const std::vector<const Field*>& parts) {
+  std::size_t total = 0, nt = 0;
+  for (const Field* p : parts) total += p->data.size(), nt += p->shape[0];
+  std::vector<double> data(total);
+  std::vector<std::size_t> starts;
+  std::size_t at = 0;
+  for (const Field* p : parts) starts.push_back(at), at += p->data.size();
+  constexpr std::size_t kBlock = 1u << 20;
+  std::vector<std::pair<std::size_t, std::size_t>> work;  // (part, block)
+  for (std::size_t i = 0; i < parts.size(); ++i)
+    for (std::size_t b = 0; b * kBlock < parts[i]->data.size(); ++b) work.emplace_back(i, b);
+  const long long n_work = static_cast<long long>(work.size());
+#pragma omp parallel for schedule(static)
+  for (long long w = 0; w < n_work; ++w) {
+    const auto [i, b] = work[static_cast<std::size_t>(w)];
+    const auto& src = parts[i]->data;
+    const std::size_t lo = b * kBlock, hi = std::min(src.size(), lo + kBlock);
+    std::copy(src.begin() + static_cast<long>(lo), src.begin() + static_cast<long>(hi), data.begin() + static_cast<long>(starts[i] + lo));
+  }
+  out.shape = parts.front()->shape;
+  out.shape[0] = nt;
+  out.data = std::move(data);
 }
 
 std::string resolve_frame_decomposition(const std::string& requested, std::size_t n_frames, std::size_t ranks) {
@@ -274,7 +296,26 @@ LocalMeteorology unpack_frame(const std::string& header, const std::vector<doubl
 }
 
 LocalMeteorology combine(const std::vector<LocalMeteorology>& items) {
-  LocalMeteorology m = items.front();
+  // Step 1: metadata and small fields from the first frame; the large time
+  // series are filled by concat_all below instead of being copied twice.
+  LocalMeteorology m;
+  {
+    const LocalMeteorology& first = items.front();
+    m.x = first.x;
+    m.y = first.y;
+    m.latitude = first.latitude;
+    m.longitude = first.longitude;
+    m.ny = first.ny;
+    m.nx = first.nx;
+    m.center_lat = first.center_lat;
+    m.center_lon = first.center_lon;
+    m.dx_m = first.dx_m;
+    m.dy_m = first.dy_m;
+    m.metadata = first.metadata;
+    m.source = first.source;
+    m.valid_datetime_utc = first.valid_datetime_utc;
+    m.valid_datetimes_utc = first.valid_datetimes_utc;
+  }
   bool all10 = true, allt = true, allrh = true;
   for (const auto& it : items) {
     all10 = all10 && it.u10m && it.v10m;
@@ -283,16 +324,25 @@ LocalMeteorology combine(const std::vector<LocalMeteorology>& items) {
   }
   std::vector<std::string> datetimes;
   std::string source;
+  // Step 2: concatenate every time series along time.
+  auto gather = [&](auto member) {
+    std::vector<const Field*> parts;
+    for (const auto& it : items) parts.push_back(member(it));
+    Field f;
+    concat_all(f, parts);
+    return f;
+  };
+  m.u = gather([](const LocalMeteorology& it) { return &it.u; });
+  m.v = gather([](const LocalMeteorology& it) { return &it.v; });
+  m.precipitation_rate = gather([](const LocalMeteorology& it) { return &it.precipitation_rate; });
+  if (all10) {
+    m.u10m = gather([](const LocalMeteorology& it) { return &*it.u10m; });
+    m.v10m = gather([](const LocalMeteorology& it) { return &*it.v10m; });
+  }
+  if (allt) m.temperature_2m_c = gather([](const LocalMeteorology& it) { return &*it.temperature_2m_c; });
+  if (allrh) m.relative_humidity_2m = gather([](const LocalMeteorology& it) { return &*it.relative_humidity_2m; });
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& it = items[i];
-    if (i > 0) {
-      concat(m.u, it.u);
-      concat(m.v, it.v);
-      concat(m.precipitation_rate, it.precipitation_rate);
-      if (all10) concat(*m.u10m, *it.u10m), concat(*m.v10m, *it.v10m);
-      if (allt) concat(*m.temperature_2m_c, *it.temperature_2m_c);
-      if (allrh) concat(*m.relative_humidity_2m, *it.relative_humidity_2m);
-    }
     source += (i ? ";" : "") + it.source;
     if (it.valid_datetimes_utc && !it.valid_datetimes_utc->empty())
       datetimes.insert(datetimes.end(), it.valid_datetimes_utc->begin(), it.valid_datetimes_utc->end());
@@ -495,9 +545,30 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
       std::vector<std::size_t> own;
       for (std::size_t fi = batch_start; fi < batch_stop; ++fi)
         if ((fi - batch_start) / workers == static_cast<std::size_t>(par.rank())) own.push_back(fi);
-      // NetCDF-C is not thread-safe: read serially, downscale in parallel.
-      std::vector<spritzwrf::WRFField> inputs;
-      for (std::size_t fi : own) inputs.push_back(load_frame(fi));
+      // Frames are loaded concurrently: NetCDF-C/HDF5 calls are serialised
+      // by the library lock, while chunk inflation (NcFile::prefetch), field
+      // selection and destaggering run on the frame's own threads.
+      std::vector<spritzwrf::WRFField> inputs(own.size());
+      {
+        profile::ScopedPhase read_phase("spritzmet.read_frames(wall)");
+        const long long n_load = static_cast<long long>(own.size());
+        const int load_workers = static_cast<int>(std::min<std::size_t>(own.size(), static_cast<std::size_t>(std::max(omp, 1))));
+        const int load_inner = std::max(1, omp / std::max(load_workers, 1));
+        NestedTeams nested_load(load_workers > 1 && load_inner > 1);
+        std::string load_error;
+#pragma omp parallel for schedule(dynamic, 1) num_threads(load_workers) proc_bind(spread) if (load_workers > 1)
+        for (long long j = 0; j < n_load; ++j) {
+          if (load_workers > 1) Parallel::set_omp_threads(load_inner);
+          try {
+            inputs[static_cast<std::size_t>(j)] = load_frame(own[static_cast<std::size_t>(j)]);
+          } catch (const std::exception& e) {
+#pragma omp critical(sprtzpp_frame_load_failure)
+            if (load_error.empty()) load_error = e.what();
+          }
+        }
+        Parallel::set_omp_threads(omp);
+        if (!load_error.empty()) throw DataFormatError(load_error);
+      }
       std::vector<LocalMeteorology> computed(own.size());
       profile::ScopedPhase compute_phase("spritzmet.downscale_frames(wall)");
       const bool was_enabled = par.set_enabled(false);
@@ -555,7 +626,12 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
     }
     if (!par.is_root()) continue;
     for (auto& frame : batch_frames) {
-      if (previous && a.temporal_resolution_s) {
+      if (!a.temporal_resolution_s) {
+        // No temporal downscaling: the previous frame is never needed.
+        items.push_back(std::move(frame));
+        continue;
+      }
+      if (previous) {
         auto extra = interpolate_frames(*previous, frame, *a.temporal_resolution_s);
         for (auto& e : extra) items.push_back(std::move(e));
       } else {

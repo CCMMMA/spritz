@@ -509,9 +509,9 @@ ConcRow receptor_row(const Receptor& rec, double time, const std::optional<DateT
 }
 
 void write_concentration(const std::string& path, const std::vector<ConcRow>& rows, const std::string& format,
-                         const std::string& title) {
+                         const std::string& title, const std::map<std::string, std::string>& global_attributes) {
   std::string fmt = infer_format(path, format);
-  if (fmt == "netcdf") write_cf_concentration(path, rows);
+  if (fmt == "netcdf") write_cf_concentration(path, rows, global_attributes);
   else if (fmt == "calpuff")
     throw DataFormatError("CALPUFF-style binary concentration output is only available in the Python suite");
   else if (fmt == "legacy") write_legacy_table(path, title, rows);

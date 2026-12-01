@@ -1433,11 +1433,15 @@ Json to_payload(const LocalMeteorology& met) {
 
 namespace {
 // Variables of the SpritzMet NetCDF-CF product (Python _local_meteorology_variables).
+// Items either own derived values or refer to the LocalMeteorology arrays,
+// which outlive the write; large fields are therefore never copied.
 struct MetItem {
   std::string name;
-  std::vector<double> values;
+  std::vector<double> owned;
   std::vector<std::string> dims;
   std::string units, long_name;
+  const std::vector<double>* ref = nullptr;
+  const std::vector<double>& values() const { return ref ? *ref : owned; }
 };
 
 std::vector<MetItem> meteorology_items(const LocalMeteorology& met) {
@@ -1447,23 +1451,23 @@ std::vector<MetItem> meteorology_items(const LocalMeteorology& met) {
   std::vector<MetItem> items = {
       {"x", xs, {"x"}, "m", "local projection x coordinate"},
       {"y", ys, {"y"}, "m", "local projection y coordinate"},
-      {"latitude", met.latitude, {"y", "x"}, "degrees_north", "latitude"},
-      {"longitude", met.longitude, {"y", "x"}, "degrees_east", "longitude"},
-      {"eastward_wind", met.u.data, {"time", "z", "y", "x"}, "m s-1", "eastward wind"},
-      {"northward_wind", met.v.data, {"time", "z", "y", "x"}, "m s-1", "northward wind"},
-      {"precipitation_rate", met.precipitation_rate.data, {"time", "y", "x"}, "mm h-1", "precipitation rate"},
+      {"latitude", {}, {"y", "x"}, "degrees_north", "latitude", &met.latitude},
+      {"longitude", {}, {"y", "x"}, "degrees_east", "longitude", &met.longitude},
+      {"eastward_wind", {}, {"time", "z", "y", "x"}, "m s-1", "eastward wind", &met.u.data},
+      {"northward_wind", {}, {"time", "z", "y", "x"}, "m s-1", "northward wind", &met.v.data},
+      {"precipitation_rate", {}, {"time", "y", "x"}, "mm h-1", "precipitation rate", &met.precipitation_rate.data},
       {"wind_speed", wind_speed(met.u, met.v), {"time", "z", "y", "x"}, "m s-1", "wind speed"},
       {"wind_from_direction", wind_dir(met.u, met.v), {"time", "z", "y", "x"}, "degree", "wind direction from which blowing"},
   };
   if (met.u10m && met.v10m) {
-    items.push_back({"U10M", met.u10m->data, {"time", "y", "x"}, "m s-1", "diagnostic 10 m eastward wind"});
-    items.push_back({"V10M", met.v10m->data, {"time", "y", "x"}, "m s-1", "diagnostic 10 m northward wind"});
+    items.push_back({"U10M", {}, {"time", "y", "x"}, "m s-1", "diagnostic 10 m eastward wind", &met.u10m->data});
+    items.push_back({"V10M", {}, {"time", "y", "x"}, "m s-1", "diagnostic 10 m northward wind", &met.v10m->data});
     items.push_back({"wind_speed_10m", wind_speed(*met.u10m, *met.v10m), {"time", "y", "x"}, "m s-1", "diagnostic 10 m wind speed"});
     items.push_back({"wind_from_direction_10m", wind_dir(*met.u10m, *met.v10m), {"time", "y", "x"}, "degree",
                      "diagnostic 10 m wind direction from which blowing"});
   }
   if (met.temperature_2m_c)
-    items.push_back({"temperature_2m_c", met.temperature_2m_c->data, {"time", "y", "x"}, "degree_Celsius", "2 m air temperature"});
+    items.push_back({"temperature_2m_c", {}, {"time", "y", "x"}, "degree_Celsius", "2 m air temperature", &met.temperature_2m_c->data});
   if (met.relative_humidity_2m) {
     std::vector<double> rh = met.relative_humidity_2m->data;
     for (auto& x : rh) x = clip(x, 0.0, 1.0);
@@ -1476,13 +1480,13 @@ std::vector<MetItem> meteorology_items(const LocalMeteorology& met) {
 // ``time`` is unlimited (nc_put_var would write zero records).
 void put_item(NcFile& f, int var, const MetItem& it, std::size_t start, std::size_t nt, std::size_t nz, std::size_t ny, std::size_t nx) {
   if (it.dims.front() != "time") {
-    f.put_double(var, it.values);
+    f.put_double(var, it.values());
     return;
   }
   std::vector<std::size_t> st(it.dims.size(), 0), count;
   st[0] = start;
   for (const auto& d : it.dims) count.push_back(d == "time" ? nt : d == "z" ? nz : d == "y" ? ny : nx);
-  f.put_double_slab(var, st, count, it.values.data());
+  f.put_double_slab(var, st, count, it.values().data());
 }
 }  // namespace
 
@@ -1593,7 +1597,7 @@ std::string write_local_meteorology(const std::string& path, const LocalMeteorol
       for (; done < deferred.size(); ++done) {
         const MetItem& it = *deferred[done];
         const std::size_t maps = it.dims.size() == 4 ? nt * nz : nt;
-        if (!w->write_maps(it.name, 0, maps, it.values.data(), nt)) break;
+        if (!w->write_maps(it.name, 0, maps, it.values().data(), nt)) break;
       }
       if (!w->close()) done = 0;
     }

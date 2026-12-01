@@ -304,6 +304,15 @@ source_seed = base_seed + source_index * 1000003
 
 This means each source receives the same random stream regardless of the number of MPI ranks. The final result is therefore reproducible across serial and MPI layouts, subject to ordinary floating-point behavior.
 
+With the opt-in `run.particle_rng_mode = "parallel"` a second, block-level
+seeding layer is added: the particles of a source are cut into fixed blocks of
+`run.particle_rng_block_size` particles (default 4096) and block b uses
+`SeedSequence(source_seed_at_output, spawn_key=(b,))`. Block boundaries depend
+only on the particle count, so the C++ implementation draws and advects
+blocks on OpenMP threads with results that do not depend on the thread count
+and equal the Python ones. Results differ from the default sequential stream
+(statistically equivalent), and the mode is recorded in NetCDF products.
+
 ### Why sources rather than particles are partitioned
 
 Partitioning by source has several practical benefits:
@@ -313,7 +322,9 @@ Partitioning by source has several practical benefits:
 - It preserves deterministic seeding by source index.
 - It works well for multi-source fire, industrial, and area-source cases.
 
-For future very large single-source simulations, a particle-block decomposition could be added. That would require a second deterministic seeding layer by source and block index.
+Very large single-source simulations can use the block-level streams above
+inside a rank (OpenMP); distributing blocks across MPI ranks is not
+implemented.
 
 ## Workflow-level schema
 
@@ -485,8 +496,12 @@ run. Rank 0 receives the frames, restores time order, and writes.
 | `--checkpoint-interval` | integer ≥ 0, default `6` | Persist completed frames every N frames (0 = final write only). The first write creates the product atomically (temporary file + rename). Later checkpoints **append** only the new frames to the unlimited `time` dimension, so total output I/O is O(frames). |
 | `--netcdf-deflate-level` | 0–9, default `4` | zlib level of every product variable; 0 disables compression. |
 
-WRF reading stays serial in both implementations because NetCDF-C/HDF5 is not
-thread-safe. If one rank fails (bad input, I/O error), the CLI calls
+NetCDF-C/HDF5 is not thread-safe, so Python reads WRF files serially. sprtzpp
+loads the frames of a batch on concurrent threads: library calls are
+serialised by one lock, but the compressed chunks of the large WRF variables
+are fetched raw (`H5Dread_chunk`) and inflated, unshuffled and converted on
+the OpenMP team outside the lock, which gives the same values as NetCDF-C.
+If one rank fails (bad input, I/O error), the CLI calls
 `MPI_Abort` (Python `MPIContext.abort`, C++ `Parallel::abort`), so peers do not
 hang in a collective until the scheduler's wall-clock limit.
 

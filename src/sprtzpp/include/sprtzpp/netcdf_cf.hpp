@@ -79,7 +79,8 @@ struct ConcRow {
   Json to_json() const;
 };
 
-void write_cf_concentration(const std::string& path, const std::vector<ConcRow>& rows);
+void write_cf_concentration(const std::string& path, const std::vector<ConcRow>& rows,
+                            const std::map<std::string, std::string>& global_attributes = {});
 std::vector<ConcRow> read_cf_concentration(const std::string& path);
 void write_concentration_csv(const std::string& path, const std::vector<ConcRow>& rows);
 std::vector<ConcRow> read_concentration_csv(const std::string& path);
@@ -100,7 +101,8 @@ class DenseConcentrationWriter {
                            const std::vector<PointTemplate>& points, const std::string& z_reference,
                            const std::vector<double>* latitude, const std::vector<double>* longitude,
                            const std::vector<double>* surface_altitude, const std::vector<double>* land_cover,
-                           const std::map<double, std::string>& datetimes);
+                           const std::map<double, std::string>& datetimes,
+                           const std::map<std::string, std::string>& global_attributes = {});
   // Fields are (nz, ny, nx) maps; their chunks are compressed in parallel
   // (h5direct) when HDF5 is available, otherwise by NetCDF-C.
   void write_time(double time_value, const std::vector<double>& conc, const std::vector<double>& dry,

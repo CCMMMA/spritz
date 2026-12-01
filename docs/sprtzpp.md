@@ -62,6 +62,18 @@ statistically, not bitwise, equivalent to the default `numpy` mode, and it is
 recorded in the NetCDF global attribute `rng_mode`. The default `numpy` mode is
 bit-compatible with Python.
 
+The particle backend has the matching opt-in extension `"particle_rng_mode":
+"parallel"` in the `run` section (default `"numpy"`). Each source's particles
+are cut into fixed blocks of `run.particle_rng_block_size` particles (default
+4096), and block b draws its initial positions and every displacement from
+`numpy.random.default_rng(SeedSequence(seed_i, spawn_key=(b,)))`, where
+`seed_i` is the usual per-source, per-output seed. Blocks do not depend on
+threads or ranks, so sprtzpp draws and advects whole blocks on OpenMP threads;
+products are identical for any thread count and bit-identical between Python
+and C++. The mode is statistically, not bitwise, equivalent to `numpy` and is
+recorded in the NetCDF global attributes `particle_rng_mode` and
+`particle_rng_block_size`.
+
 ## Build and Install
 
 Requirements: CMake 3.18 or newer (3.21 for presets) and a C++17 compiler.
@@ -236,13 +248,17 @@ can be read from the logs.
   per-cell arithmetic), divergence/gradient slices,
   wind speed/direction diagnostics, NetCDF chunk compression and SpritzFire
   CSV formatting. Every loop writes to disjoint cells or uses ordered
-  reductions, so results do not depend on the thread count. Two sequential
-  random streams stay serial but are overlapped with parallel work without
-  changing the draw order: the particle backend draws the displacements of
-  step s + 1 on one thread while the others advect step s, and the SpritzFire
-  CA step consumes realization candidate lists in realization order while the
-  rest of the team builds the next lists (probability, rate of spread and
-  arrival time are precomputed in the parallel sweep). See
+  reductions, so results do not depend on the thread count. With the opt-in
+  order-independent streams (`run.particle_rng_mode = "parallel"`,
+  `fire.rng_mode = "parallel"`) no random stream is serial: each thread draws
+  and advects whole particle blocks through all steps, and the SpritzFire
+  sweep gives each thread whole rows of the active window across all
+  realizations, keeping the per-cell maximum rate of spread in place. The
+  default sequential NumPy streams stay serial but are overlapped with
+  parallel work without changing the draw order: the particle backend draws
+  the displacements of step s + 1 on one thread while the others advect step
+  s, and the SpritzFire CA step consumes realization candidate lists in
+  realization order while the rest of the team builds the next lists. See
   [openmp_scaling.md](openmp_scaling.md).
 - **CUDA.** `puff_grid_kernel` (Gaussian puff concentration grid), `idw_kernel`
   (IDW weight application with the same pairwise summation order) and
@@ -258,7 +274,14 @@ can be read from the logs.
   frame gets a nested team of `OMP_NUM_THREADS / frames` threads for its own
   kernel loops (Jacobi sweeps, IDW, divergence), so 4 frames still use 8 or 16
   cores. `--decomposition rows` keeps the target-row partition described
-  above. WRF files are read serially because NetCDF-C/HDF5 is not thread-safe.
+  above. The frames of a batch are also read concurrently. NetCDF-C and HDF5
+  are not thread-safe, so every `NcFile` call holds one process-wide lock
+  (`netcdf_mutex()`), while `NcFile::prefetch` fetches the compressed chunks
+  of the gridded WRF variables with HDF5 direct chunk reads under that lock
+  and inflates, unshuffles and converts them on the OpenMP team without it
+  (`h5direct::read_variables`). The values are those of `nc_get_var_double`;
+  variables with other filters, unallocated chunks or non-native types, and
+  builds without HDF5, use the ordinary NetCDF-C read.
   The IDW neighbour plan is cached across frames by exact geometry (a
   mutex-protected cache of 8 plans, as Python's LRU). See
   [parallelization.md](parallelization.md#spritzwrf--spritzmet-time-frame-scheduling).
@@ -280,7 +303,9 @@ can be read from the logs.
   checkpoints every `--checkpoint-interval` frames (default 6, 0 = final only):
   the first write creates the product, later ones append the new frames to the
   unlimited `time` dimension (`append_local_meteorology`), so output I/O is
-  O(frames) rather than a rewrite of the growing file. Checkpoint appends are
+  O(frames) rather than a rewrite of the growing file. Frames are combined
+  with one pre-sized parallel copy per field and the product items refer to
+  the combined arrays instead of copying them. Checkpoint appends are
   still compressed by NetCDF-C on one thread; `--netcdf-deflate-level 0`
   removes that cost at the cost of larger files (see
   [performance.md](performance.md)).

@@ -66,7 +66,7 @@ ConcRow receptor_row(const Receptor& rec, double time, const std::optional<DateT
                      const SuiteConfig& config);
 
 void write_concentration(const std::string& path, const std::vector<ConcRow>& rows, const std::string& format,
-                         const std::string& title);
+                         const std::string& title, const std::map<std::string, std::string>& global_attributes = {});
 
 struct RunOptions {
   std::optional<std::string> terrain_input;

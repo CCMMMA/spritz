@@ -577,7 +577,8 @@ std::vector<int> def_field_vars(NcFile& f, bool surface, bool has_ll) {
 std::string str_or_repr(const std::string& repr, double v) { return repr.empty() ? py_float_repr(v) : repr; }
 }  // namespace
 
-void write_cf_concentration(const std::string& path, const std::vector<ConcRow>& rows) {
+void write_cf_concentration(const std::string& path, const std::vector<ConcRow>& rows,
+                            const std::map<std::string, std::string>& global_attributes) {
   fs::path p(path);
   if (p.has_parent_path()) fs::create_directories(p.parent_path());
   auto field = concentration_field(rows);
@@ -621,6 +622,7 @@ void write_cf_concentration(const std::string& path, const std::vector<ConcRow>&
   f.att_text(-1, "title", has_field && has_receptors ? "Spritz receptor and gridded concentration"
                           : has_field                ? "Spritz gridded concentration"
                                                      : "Spritz receptor concentration");
+  for (const auto& [key, value] : global_attributes) f.att_text(-1, key, value);
   if (!datetime_by_time.empty()) {
     std::vector<std::string> dts;
     for (double t : times) dts.push_back(datetime_by_time.count(t) ? datetime_by_time[t] : "");
@@ -877,7 +879,8 @@ DenseConcentrationWriter::DenseConcentrationWriter(
     const std::string& path, const std::vector<double>& times, const std::vector<double>& x, const std::vector<double>& y,
     const std::vector<double>& z, const std::vector<PointTemplate>& points, const std::string& z_reference,
     const std::vector<double>* latitude, const std::vector<double>* longitude, const std::vector<double>* surface_altitude,
-    const std::vector<double>* land_cover, const std::map<double, std::string>& datetimes)
+    const std::vector<double>* land_cover, const std::map<double, std::string>& datetimes,
+    const std::map<std::string, std::string>& global_attributes)
     : path_(path), times_(times), nx_(x.size()), ny_(y.size()), nz_(z.size()), npoints_(points.size()) {
   if (!netcdf_available()) throw DataFormatError("direct dense NetCDF concentration writing requires NetCDF");
   file_ = NcFile::create(path);
@@ -889,6 +892,9 @@ DenseConcentrationWriter::DenseConcentrationWriter(
   f.def_dim("field_x", nx_);
   f.att_text(-1, "Conventions", "CF-1.8");
   f.att_text(-1, "title", npoints_ ? "Spritz receptor and gridded concentration" : "Spritz gridded concentration");
+  // Opt-in settings that change results (e.g. particle_rng_mode) are recorded
+  // as global text attributes, in key order as in the Python writer.
+  for (const auto& [key, value] : global_attributes) f.att_text(-1, key, value);
   if (!datetimes.empty()) {
     std::vector<std::string> dts;
     for (double t : times) dts.push_back(datetimes.count(t) ? datetimes.at(t) : "");

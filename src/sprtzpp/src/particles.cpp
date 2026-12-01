@@ -5,11 +5,22 @@
 // ``default_rng`` stream with the same per-source seeds and the same draw
 // order, so particle clouds match the Python suite.  Sources are split across
 // MPI ranks (as in Python); per-particle advection is threaded with OpenMP.
+//
+// RNG modes (``run.particle_rng_mode``):
+//  * ``numpy`` (default): one sequential ``default_rng(seed_i)`` stream per
+//    source and output time; drawing it is serial.
+//  * ``parallel``: opt-in. Particles are cut into fixed blocks of
+//    ``run.particle_rng_block_size`` (default 4096) and block b draws from
+//    ``default_rng(SeedSequence(seed_i, spawn_key=(b,)))``.  The blocks do
+//    not depend on the thread count, so each block is drawn and advected by
+//    one thread and results are identical for any team size and to Python.
 #include "sprtzpp/particles.hpp"
 #include "sprtzpp/profile.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
+#include <optional>
 #include <set>
 
 #include "sprtzpp/log.hpp"
@@ -84,6 +95,9 @@ bool is_grid_receptor_id(const std::string& id, std::size_t nz, std::size_t ny, 
   return parts.size() == 3 && parts[0] < nz && parts[1] < ny && parts[2] < nx;
 }
 
+// Fixed particle block of the "parallel" RNG mode (one spawned stream per block).
+constexpr long long DEFAULT_PARTICLE_RNG_BLOCK = 4096;
+
 long bin_index(const std::vector<double>& edges, double v) {
   const std::size_t n = edges.size();
   if (!(v >= edges.front() && v <= edges.back())) return -1;
@@ -136,6 +150,14 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
   double washout = spritz::precipitation_washout_rate(config, meteo);
   double ambient = num::nanmean(meteo.temperature.data);
   bool downwash = spritz::py_bool(config.run.find("stack_tip_downwash"), true);
+  const std::string rng_mode = run_text(config, {"particle_rng_mode"}, "numpy");
+  if (rng_mode != "numpy" && rng_mode != "parallel") throw DataFormatError("run.particle_rng_mode must be numpy or parallel");
+  const bool parallel_rng = rng_mode == "parallel";
+  const Json* block_v = config.run_value({"particle_rng_block_size"});
+  const long long rng_block = block_v ? block_v->as_int() : DEFAULT_PARTICLE_RNG_BLOCK;
+  if (rng_block <= 0) throw DataFormatError("run.particle_rng_block_size must be positive");
+  SPRTZ_LOG_INFO("Spritz particles: rng_mode=%s%s", rng_mode.c_str(),
+                 parallel_rng ? (" block_size=" + std::to_string(rng_block)).c_str() : "");
 
   auto levels = spritz::field_z_levels(config);
   auto gx = config.grid.x(), gy = config.grid.y();
@@ -178,6 +200,10 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
   Range local_sources = par.partition(config.sources.size());
   auto times = spritz::output_times(config);
 
+  // Opt-in RNG settings change results: record them in NetCDF products.
+  const std::map<std::string, std::string> rng_attributes =
+      parallel_rng ? std::map<std::string, std::string>{{"particle_rng_mode", rng_mode}, {"particle_rng_block_size", std::to_string(rng_block)}}
+                   : std::map<std::string, std::string>{};
   std::optional<DenseConcentrationWriter> writer;
   if (dense && par.is_root()) {
     std::vector<double> lat, lon;
@@ -186,10 +212,20 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
     writer.emplace(output, times, gx, gy, levels, spritz::point_templates(point_receptors),
                    spritz::concentration_field_z_reference(config, meteo), ll ? &lat : nullptr, ll ? &lon : nullptr,
                    terrain.terrain_m ? &*terrain.terrain_m : nullptr, terrain.land_cover ? &*terrain.land_cover : nullptr,
-                   spritz::output_datetimes(config, times));
+                   spritz::output_datetimes(config, times),
+                   rng_attributes);
   }
   const double output_interval = config.run.contains("output_interval_s") ? config.run.at("output_interval_s").as_double() : duration;
   std::vector<ConcRow> rows;
+  // Dense field buffers are reused across output times (the writer is
+  // synchronous) and zeroed by the team, instead of being reallocated and
+  // zero-filled on one thread at every output.
+  std::vector<double> field_c, field_d, field_w;
+  if (dense) {
+    field_c.resize(nz * ny * nx);
+    field_d.resize(field_c.size());
+    field_w.resize(field_c.size());
+  }
   setup_phase.stop();
 
   for (std::size_t ti = 0; ti < times.size(); ++ti) {
@@ -197,11 +233,15 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
     auto sdt = spritz::sample_datetime(config, t);
     double ff = spritz::firefighters_emission_factor(config, sdt);
     std::vector<double> local_values(receptors.size() * 3, 0.0);
-    std::vector<double> field_c, field_d, field_w;
     if (dense) {
-      field_c.assign(nz * ny * nx, 0.0);
-      field_d.assign(field_c.size(), 0.0);
-      field_w.assign(field_c.size(), 0.0);
+      const long long n_field = static_cast<long long>(field_c.size());
+#pragma omp parallel for schedule(static)
+      for (long long q = 0; q < n_field; ++q) {
+        const std::size_t i = static_cast<std::size_t>(q);
+        field_c[i] = 0.0;
+        field_d[i] = 0.0;
+        field_w[i] = 0.0;
+      }
     }
     double window = std::min(duration, std::max(t, 0.0));
     if (window <= 0.0) window = std::min(duration, output_interval);
@@ -212,21 +252,47 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
       double ground = spritz::source_ground_altitude_m(src, terrain, config);
       double release = spritz::source_release_height_agl_m(src);
       long long seed_i = base_seed + static_cast<long long>(si) * 1000003 + static_cast<long long>(std::nearbyint(t * 10.0));
-      Generator rng(static_cast<std::uint64_t>(seed_i));
       const std::size_t count =
           static_cast<std::size_t>(std::max<long long>(1, static_cast<long long>(std::nearbyint(static_cast<double>(n_particles) * src.emission_rate / total_emission))));
-      // Draw order identical to NumPy: travel, initial z, optional x/y spread.
       std::vector<double> travel(count), px(count, src.x), py(count, src.y), pz(count);
-      for (auto& v : travel) v = rng.uniform(0.0, window);
-      for (auto& v : pz) v = ground + release + rng.normal(0.0, sigma_z);
-      if (src.width > 0 || src.length > 0) {
-        for (auto& v : px) v += rng.uniform(-0.5 * src.length, 0.5 * src.length);
-        for (auto& v : py) v += rng.uniform(-0.5 * src.width, 0.5 * src.width);
+      profile::ScopedPhase release_phase("particles.release");
+      const bool spread = src.width > 0 || src.length > 0;
+      // Draw order of one stream: travel, initial z, optional x/y spread,
+      // each over the particles of the stream.
+      auto initial_draws = [&](Generator& g, std::size_t lo, std::size_t hi) {
+        for (std::size_t i = lo; i < hi; ++i) travel[i] = g.uniform(0.0, window);
+        for (std::size_t i = lo; i < hi; ++i) pz[i] = ground + release + g.normal(0.0, sigma_z);
+        if (spread) {
+          for (std::size_t i = lo; i < hi; ++i) px[i] += g.uniform(-0.5 * src.length, 0.5 * src.length);
+          for (std::size_t i = lo; i < hi; ++i) py[i] += g.uniform(-0.5 * src.width, 0.5 * src.width);
+        }
+      };
+      const std::size_t block = parallel_rng ? static_cast<std::size_t>(rng_block) : count;
+      const std::size_t n_blocks = (count + block - 1) / block;
+      std::optional<Generator> rng;
+      std::vector<std::unique_ptr<Generator>> block_rngs;
+      if (parallel_rng) {
+        // Step 1 (parallel mode): one spawned stream per fixed block,
+        // seeded and drawn by whichever thread owns the block.
+        block_rngs.resize(n_blocks);
+        const long long nb = static_cast<long long>(n_blocks);
+#pragma omp parallel for schedule(dynamic, 1)
+        for (long long bb = 0; bb < nb; ++bb) {
+          const std::size_t b = static_cast<std::size_t>(bb);
+          block_rngs[b] = std::make_unique<Generator>(static_cast<std::uint64_t>(seed_i), std::vector<std::uint32_t>{static_cast<std::uint32_t>(b)});
+          initial_draws(*block_rngs[b], b * block, std::min(count, (b + 1) * block));
+        }
+      } else {
+        rng.emplace(static_cast<std::uint64_t>(seed_i));
+        initial_draws(*rng, 0, count);
       }
       if (lower(src.source_type) == "flare")
         for (auto& v : pz) v += std::pow(std::max(src.heat_release, 0.0), 1.0 / 3.0) * 0.01;
       std::vector<double> release_time(count), step_dt(count);
-      for (std::size_t i = 0; i < count; ++i) {
+      const long long n_rel = static_cast<long long>(count);
+#pragma omp parallel for schedule(static)
+      for (long long ii = 0; ii < n_rel; ++ii) {
+        const std::size_t i = static_cast<std::size_t>(ii);
         release_time[i] = std::max(t - travel[i], 0.0);
         step_dt[i] = travel[i] / static_cast<double>(advection_steps);
       }
@@ -253,17 +319,54 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
           pz[i] += h - (ground + release);
         }
       }
-      std::vector<double> bweights(count, 1.0), rnd(3 * count), rnd_next(3 * count);
+      release_phase.stop();
+      std::vector<double> bweights(count, 1.0);
       profile::ScopedPhase advect_phase("particles.advect");
+      // One advection step of particle i with displacements (rx, ry, rz):
+      // the particle samples the wind at its pre-step position, then moves.
+      auto advect = [&](std::size_t i, long long step, double rx, double ry, double rz) {
+        double ct = release_time[i] + (static_cast<double>(step) + 0.5) * step_dt[i];
+        double ui, vi;
+        wind.sample(px[i], py[i], pz[i], ct, ui, vi);
+        px[i] = px[i] + ui * step_dt[i] + rx;
+        py[i] = py[i] + vi * step_dt[i] + ry;
+        pz[i] = pz[i] + rz;
+        if (src.settling_velocity > 0.0) pz[i] = pz[i] - src.settling_velocity * step_dt[i];
+        double mass = 1.0;
+        vertical_boundary(pz[i], mass, 0.0, top_m, absorb, open_top);
+        bweights[i] *= mass;
+      };
+      if (parallel_rng) {
+        // Parallel mode: a block's particles never interact with other
+        // blocks, so each thread draws and advects whole blocks through all
+        // steps (dx, dy, dz of the block per step, in that order).
+        const long long nb = static_cast<long long>(n_blocks);
+#pragma omp parallel
+        {
+          std::vector<double> r(3 * block);
+#pragma omp for schedule(dynamic, 1)
+          for (long long bb = 0; bb < nb; ++bb) {
+            const std::size_t b = static_cast<std::size_t>(bb), lo = b * block, hi = std::min(count, lo + block), n = hi - lo;
+            Generator& g = *block_rngs[b];
+            for (long long step = 0; step < advection_steps; ++step) {
+              for (std::size_t i = 0; i < n; ++i) r[i] = g.normal(0.0, std::sqrt(2.0 * kx * step_dt[lo + i]));
+              for (std::size_t i = 0; i < n; ++i) r[n + i] = g.normal(0.0, std::sqrt(2.0 * ky * step_dt[lo + i]));
+              for (std::size_t i = 0; i < n; ++i) r[2 * n + i] = g.normal(0.0, std::sqrt(2.0 * kz * step_dt[lo + i]));
+              for (std::size_t i = 0; i < n; ++i) advect(lo + i, step, r[i], r[n + i], r[2 * n + i]);
+            }
+          }
+        }
+      } else {
+      std::vector<double> rnd(3 * count), rnd_next(3 * count);
       // Sequential RNG (bit-compatible stream): dx, dy, dz arrays in turn,
       // one step after the other.  The draws do not depend on the particle
       // positions, so the stream for step s + 1 is drawn by one thread while
       // the others advect step s; the draw order, and hence every value, is
       // that of the serial loop.
       auto draw_step = [&](std::vector<double>& out) {
-        for (std::size_t i = 0; i < count; ++i) out[i] = rng.normal(0.0, std::sqrt(2.0 * kx * step_dt[i]));
-        for (std::size_t i = 0; i < count; ++i) out[count + i] = rng.normal(0.0, std::sqrt(2.0 * ky * step_dt[i]));
-        for (std::size_t i = 0; i < count; ++i) out[2 * count + i] = rng.normal(0.0, std::sqrt(2.0 * kz * step_dt[i]));
+        for (std::size_t i = 0; i < count; ++i) out[i] = rng->normal(0.0, std::sqrt(2.0 * kx * step_dt[i]));
+        for (std::size_t i = 0; i < count; ++i) out[count + i] = rng->normal(0.0, std::sqrt(2.0 * ky * step_dt[i]));
+        for (std::size_t i = 0; i < count; ++i) out[2 * count + i] = rng->normal(0.0, std::sqrt(2.0 * kz * step_dt[i]));
       };
       draw_step(rnd);
       const long long n_count = static_cast<long long>(count);
@@ -278,19 +381,11 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
 #pragma omp for schedule(dynamic, 2048)
           for (long long ii = 0; ii < n_count; ++ii) {
             std::size_t i = static_cast<std::size_t>(ii);
-            double ct = release_time[i] + (static_cast<double>(step) + 0.5) * step_dt[i];
-            double ui, vi;
-            wind.sample(px[i], py[i], pz[i], ct, ui, vi);
-            px[i] = px[i] + ui * step_dt[i] + rnd[i];
-            py[i] = py[i] + vi * step_dt[i] + rnd[count + i];
-            pz[i] = pz[i] + rnd[2 * count + i];
-            if (src.settling_velocity > 0.0) pz[i] = pz[i] - src.settling_velocity * step_dt[i];
-            double mass = 1.0;
-            vertical_boundary(pz[i], mass, 0.0, top_m, absorb, open_top);
-            bweights[i] *= mass;
+            advect(i, step, rnd[i], rnd[count + i], rnd[2 * count + i]);
           }
         }
         if (prefetch) rnd.swap(rnd_next);
+      }
       }
       advect_phase.stop();
       profile::ScopedPhase tally_phase("particles.tally");
@@ -418,7 +513,7 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
   profile::ScopedPhase close_phase("particles.write_close");
   if (writer) writer->close();
   if (par.is_root() && !dense)
-    spritz::write_concentration(output, rows, output_format, "Spritz particle concentration and deposition table");
+    spritz::write_concentration(output, rows, output_format, "Spritz particle concentration and deposition table", rng_attributes);
   par.barrier();
   return rows;
 }

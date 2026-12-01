@@ -111,9 +111,12 @@ FireFront::FireFront(std::vector<float> dem, std::vector<std::int8_t> fuel, std:
   bb_c1_ = -1;
   if (dem_.size() != ny * nx || fuel_.size() != ny * nx) throw DataFormatError("dem and fuel must have same shape");
   // Slopes toward each neighbour (degrees, float32), with edge padding.
+  // Every (cell, neighbour) entry is independent: rows run in parallel.
   slope_.assign(ny * nx * 8, 0.0f);
-  for (std::size_t r = 0; r < ny; ++r)
-    for (std::size_t c = 0; c < nx; ++c)
+  const long long n_rows = static_cast<long long>(ny);
+#pragma omp parallel for schedule(static)
+  for (long long row = 0; row < n_rows; ++row)
+    for (std::size_t c = 0, r = static_cast<std::size_t>(row); c < nx; ++c)
       for (int k = 0; k < 8; ++k) {
         long rr = std::min<long>(std::max<long>(static_cast<long>(r) + NEIGHBOR_DR[k], 0), static_cast<long>(ny) - 1);
         long cc = std::min<long>(std::max<long>(static_cast<long>(c) + NEIGHBOR_DC[k], 0), static_cast<long>(nx) - 1);
@@ -123,7 +126,10 @@ FireFront::FireFront(std::vector<float> dem, std::vector<std::int8_t> fuel, std:
       }
   // f_slope per (cell, neighbour): the same doubles as evaluating it per draw.
   slope_factor_.resize(slope_.size());
-  for (std::size_t i = 0; i < slope_.size(); ++i) slope_factor_[i] = f_slope(static_cast<double>(slope_[i]));
+  const long long n_slopes = static_cast<long long>(slope_.size());
+#pragma omp parallel for schedule(static)
+  for (long long i = 0; i < n_slopes; ++i)
+    slope_factor_[static_cast<std::size_t>(i)] = f_slope(static_cast<double>(slope_[static_cast<std::size_t>(i)]));
   const std::size_t total = static_cast<std::size_t>(R_) * ny * nx;
   burning_.assign(total, 0);
   arrived_.assign(total, std::numeric_limits<float>::infinity());
@@ -326,50 +332,46 @@ void FireFront::ca_step_parallel(const float* ws, const float* wd, const float* 
     return;
   }
   // Only the burning bounding box padded by one cell can receive fire.
-  const std::size_t wh = static_cast<std::size_t>(r1 - r0), ww = static_cast<std::size_t>(c1 - c0), wplane = wh * ww;
-  std::vector<float> ros_real(static_cast<std::size_t>(R_) * wplane, 0.0f);
-  const long long total = static_cast<long long>(R_) * static_cast<long long>(wplane);
+  // Pre-step burning state is read-only during the sweep and every target
+  // cell is owned by one iteration, so the result does not depend on the
+  // thread count.  Threads own whole window rows: each row loops over the
+  // realizations and keeps the per-cell maximum ROS directly in ros_grid
+  // (max is order-free), so no per-realization ROS buffer is allocated,
+  // zeroed and reduced every step.
   profile::ScopedPhase sweep_phase("fire.ca_sweep");
-  // Pre-step burning state is read-only during the sweep; every target cell
-  // is owned by one iteration, so the result is thread-count independent.
-#pragma omp parallel for schedule(static)
-  for (long long q = 0; q < total; ++q) {
-    const std::size_t real = static_cast<std::size_t>(q) / wplane, wcell = static_cast<std::size_t>(q) % wplane;
-    const std::size_t tgt = (static_cast<std::size_t>(r0) + wcell / ww) * nx_ + static_cast<std::size_t>(c0) + wcell % ww;
-    std::size_t off = real * plane;
-    if (burning_[off + tgt] || pending_[off + tgt] <= limit) continue;
-    int fj = fuel_[tgt];
-    if (fj == 0) continue;
-    long nr = static_cast<long>(tgt / nx_), nc = static_cast<long>(tgt % nx_);
-    float best_ros = 0.0f, pend = pending_[off + tgt];
-    for (int k = 0; k < 8; ++k) {
-      long r = nr - NEIGHBOR_DR[k], c = nc - NEIGHBOR_DC[k];
-      if (r < 0 || r >= static_cast<long>(ny_) || c < 0 || c >= static_cast<long>(nx_)) continue;
-      std::size_t src = static_cast<std::size_t>(r) * nx_ + static_cast<std::size_t>(c);
-      if (!burning_[off + src]) continue;
-      const double fw = wang ? f_wind_wang(NEIGHBOR_BEARING[k], wd[tgt], ws[tgt]) : f_wind_classic(NEIGHBOR_BEARING[k], wd[tgt], ws[tgt]);
-      const double fs = slope_factor_[src * 8 + static_cast<std::size_t>(k)], fm = f_moisture(mst[tgt]);
-      const double base = P_NOM[fuel_[src]][fj];
-      const double p = base <= 0.0 ? 0.0 : std::min(1.0, base * fw * fs * fm);
-      if (counter_uniform(static_cast<std::uint64_t>(cfg_.seed), step, real, src, static_cast<std::uint64_t>(k)) >= p) continue;
-      double rj = std::max(1e-5, NOMINAL_ROS[fj] * fw * fs * fm);
-      best_ros = std::max(best_ros, static_cast<float>(rj));
-      pend = std::min(pend, static_cast<float>(t + transition_time(rj, dx_, IS_DIAGONAL[k])));
+  const long long n_rows = static_cast<long long>(r1 - r0);
+  const std::uint64_t seed = static_cast<std::uint64_t>(cfg_.seed);
+#pragma omp parallel for schedule(dynamic, 2)
+  for (long long rr = 0; rr < n_rows; ++rr) {
+    const long nr = r0 + static_cast<long>(rr);
+    for (std::size_t real = 0; real < static_cast<std::size_t>(R_); ++real) {
+      const std::size_t off = real * plane;
+      for (long nc = c0; nc < c1; ++nc) {
+        const std::size_t tgt = static_cast<std::size_t>(nr) * nx_ + static_cast<std::size_t>(nc);
+        if (burning_[off + tgt] || pending_[off + tgt] <= limit) continue;
+        const int fj = fuel_[tgt];
+        if (fj == 0) continue;
+        float best_ros = 0.0f, pend = pending_[off + tgt];
+        for (int k = 0; k < 8; ++k) {
+          long r = nr - NEIGHBOR_DR[k], c = nc - NEIGHBOR_DC[k];
+          if (r < 0 || r >= static_cast<long>(ny_) || c < 0 || c >= static_cast<long>(nx_)) continue;
+          std::size_t src = static_cast<std::size_t>(r) * nx_ + static_cast<std::size_t>(c);
+          if (!burning_[off + src]) continue;
+          const double fw = wang ? f_wind_wang(NEIGHBOR_BEARING[k], wd[tgt], ws[tgt]) : f_wind_classic(NEIGHBOR_BEARING[k], wd[tgt], ws[tgt]);
+          const double fs = slope_factor_[src * 8 + static_cast<std::size_t>(k)], fm = f_moisture(mst[tgt]);
+          const double base = P_NOM[fuel_[src]][fj];
+          const double p = base <= 0.0 ? 0.0 : std::min(1.0, base * fw * fs * fm);
+          if (counter_uniform(seed, step, real, src, static_cast<std::uint64_t>(k)) >= p) continue;
+          double rj = std::max(1e-5, NOMINAL_ROS[fj] * fw * fs * fm);
+          best_ros = std::max(best_ros, static_cast<float>(rj));
+          pend = std::min(pend, static_cast<float>(t + transition_time(rj, dx_, IS_DIAGONAL[k])));
+        }
+        pending_[off + tgt] = pend;
+        ros_grid[tgt] = std::max(ros_grid[tgt], best_ros);
+      }
     }
-    pending_[off + tgt] = pend;
-    ros_real[real * wplane + wcell] = best_ros;
   }
   sweep_phase.stop();
-  profile::ScopedPhase ros_phase("fire.ca_ros_max");
-  // Maximum over realizations per window cell (max is order-free).
-  const long long n_wcells = static_cast<long long>(wplane);
-#pragma omp parallel for schedule(static)
-  for (long long wcl = 0; wcl < n_wcells; ++wcl) {
-    const std::size_t wc = static_cast<std::size_t>(wcl);
-    const std::size_t c = (static_cast<std::size_t>(r0) + wc / ww) * nx_ + static_cast<std::size_t>(c0) + wc % ww;
-    for (std::size_t real = 0; real < static_cast<std::size_t>(R_); ++real) ros_grid[c] = std::max(ros_grid[c], ros_real[real * wplane + wc]);
-  }
-  ros_phase.stop();
   commit_and_intensity(ros_grid, mst, t, dt);
 }
 
@@ -563,7 +565,8 @@ FireResult FireFront::run(const std::vector<float>& ws, const std::vector<float>
   res.fire_probability = fire_probability();
   res.arrival_time = mean_arrival_time();
   res.intensity = current_intensity();
-  res.snapshots = snapshots_;
+  res.snapshots = std::move(snapshots_);  // run() is the last reader
+  snapshots_.clear();
   return res;
 }
 
@@ -626,9 +629,12 @@ std::vector<float> buoyancy_corrected_wind(const std::vector<float>& ws, const s
 // ----------------------------------------------------------------------- I/O
 namespace {
 std::vector<float> nan_grid(std::size_t n) { return std::vector<float>(n, std::nanf("")); }
-std::vector<Snapshot> snaps_or_final(const FireResult& r) {
+// The result's snapshots, or one final snapshot kept in ``fallback`` (no
+// copy of the snapshot maps when they exist).
+const std::vector<Snapshot>& snaps_or_final(const FireResult& r, std::vector<Snapshot>& fallback) {
   if (!r.snapshots.empty()) return r.snapshots;
-  return {Snapshot{0.0, r.fire_probability, r.intensity}};
+  fallback = {Snapshot{0.0, r.fire_probability, r.intensity}};
+  return fallback;
 }
 Json float_grid_json(const std::vector<float>& v, std::size_t ny, std::size_t nx) {
   Json rows = Json::array();
@@ -661,7 +667,8 @@ void write_netcdf(const std::string& path, const FireResult& r, const FireGridIn
   const double dx = grid.dx, dy = grid.dy;
   fs::path p(path);
   if (p.has_parent_path()) fs::create_directories(p.parent_path());
-  auto snaps = snaps_or_final(r);
+  std::vector<Snapshot> final_snapshot;
+  const std::vector<Snapshot>& snaps = snaps_or_final(r, final_snapshot);
   const std::size_t nt = snaps.size(), ny = r.ny, nx = r.nx;
   std::string tmp = path + ".tmp";
   std::vector<float> prob, inten;
@@ -719,9 +726,16 @@ void write_netcdf(const std::string& path, const FireResult& r, const FireGridIn
       const std::vector<float>& values = std::string(name) == "lat" ? grid.lat : grid.lon;
       f.put_float(v, values.size() == ny * nx ? values : nan2);
     }
-    for (const auto& s : snaps) {
-      prob.insert(prob.end(), s.fire_probability.begin(), s.fire_probability.end());
-      inten.insert(inten.end(), s.intensity.begin(), s.intensity.end());
+    // Snapshots are concatenated with one parallel copy per snapshot.
+    const std::size_t map = ny * nx;
+    prob.resize(nt * map);
+    inten.resize(nt * map);
+    const long long n_snaps = static_cast<long long>(nt);
+#pragma omp parallel for schedule(static)
+    for (long long k = 0; k < n_snaps; ++k) {
+      const auto& s = snaps[static_cast<std::size_t>(k)];
+      std::copy(s.fire_probability.begin(), s.fire_probability.end(), prob.begin() + static_cast<long>(static_cast<std::size_t>(k) * map));
+      std::copy(s.intensity.begin(), s.intensity.end(), inten.begin() + static_cast<long>(static_cast<std::size_t>(k) * map));
     }
     // One (y, x) map per chunk (Python firefront_io map_chunks): snapshots
     // compress independently, in parallel when HDF5 direct writes exist.
@@ -918,8 +932,11 @@ FireGridInfo fire_grid_info(const SuiteConfig& config) {
     const std::size_t ny = static_cast<std::size_t>(config.grid.ny), nx = static_cast<std::size_t>(config.grid.nx);
     g.lat.resize(ny * nx);
     g.lon.resize(ny * nx);
-    for (std::size_t r = 0; r < ny; ++r)
-      for (std::size_t c = 0; c < nx; ++c) {
+    // Cells are independent (const projection): rows run in parallel.
+    const long long n_rows = static_cast<long long>(ny);
+#pragma omp parallel for schedule(static)
+    for (long long row = 0; row < n_rows; ++row)
+      for (std::size_t c = 0, r = static_cast<std::size_t>(row); c < nx; ++c) {
         auto [lon, lat] = proj.inverse(g.x0 + static_cast<double>(c) * g.dx, g.y0 + static_cast<double>(r) * g.dy);
         g.lat[r * nx + c] = static_cast<float>(lat);
         g.lon[r * nx + c] = static_cast<float>(lon);
@@ -1106,8 +1123,10 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
     result.set("parallel", "mpi");
     return result;
   }
+  profile::ScopedPhase setup_phase("fire.setup");
   FireFront front(std::vector<float>(ny * nx, 0.0f), std::vector<std::int8_t>(ny * nx, 3), ny, nx, fire, cell_dx);
   if (!schedule.cells.empty()) front.schedule_ignitions(schedule.cells);
+  setup_phase.stop();
   profile::ScopedPhase run_phase("fire.run");
   FireResult r = front.run(ws, wd, nullptr, 0.0, use_gpu);
   run_phase.stop();

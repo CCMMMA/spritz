@@ -71,7 +71,8 @@ end in about 12 s each, mostly interpreter start-up and plotting.
 ![Default product scaling](assets/performance_scaling.png)
 
 With the default product, all parallel modes are bounded by serial work on
-rank 0: reading WRF files (NetCDF-C/HDF5 is not thread-safe) and above all
+rank 0: reading WRF files (serial in Python; sprtzpp now reads frames
+concurrently and inflates their chunks in parallel) and above all
 zlib compression in HDF5, which takes 1.7 s of the 2.05 s C++ OpenMP run on
 the M4 Max (12 h case; 0.33 s at deflate level 0). C++ OpenMP still gains
 1.4–1.8×. These matrix runs predate the parallel chunk compression of
@@ -158,6 +159,14 @@ implementations unless noted:
     [openmp_scaling.md](openmp_scaling.md), this moves the C++ speed-up at
     8 threads on Rainbow from 1.3–2.2× to 2.7–5.3×. Python still compresses
     serially through netCDF4.
+11. **Sequential random streams and WRF reads** (C++): the opt-in
+    `run.particle_rng_mode = "parallel"` block streams and the row-parallel
+    `fire.rng_mode = "parallel"` sweep remove the sequential draws, and WRF
+    frames are read concurrently with chunk decoding on the OpenMP team. At
+    8 threads on Rainbow the particle model reaches 5.4× (3.26 s, against
+    5.26 s with the sequential stream), SpritzMet 5.1× (5.75 s, against
+    6.83 s) and SpritzFire 1.24 s (against 1.61 s); see
+    [openmp_scaling.md](openmp_scaling.md).
 
 ## Tuning guide
 

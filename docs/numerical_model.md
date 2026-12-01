@@ -94,7 +94,12 @@ Shared first-order losses are applied as `exp(-lambda dt)`. The particle
 backend uses Fickian random-walk increments `sqrt(2 K dt) N(0,1)` for each
 coordinate, with constant diffusivity keys `particle_kx_m2_s`,
 `particle_ky_m2_s`, and `particle_kz_m2_s` available for idealized validation
-and screening runs.
+and screening runs. The normal increments come from one sequential NumPy
+stream per source and output time (`particle_rng_mode = "numpy"`, default) or,
+opt-in, from one spawned stream per fixed block of `particle_rng_block_size`
+particles (`particle_rng_mode = "parallel"`), which the C++ implementation
+advects on OpenMP threads; the two modes are statistically, not bitwise,
+equivalent (see [particle_model.md](particle_model.md)).
 Omit `output_interval_s` to keep the legacy single output at `time=0`. When it
 is set, Spritz emits concentration/deposition rows at that interval, independent
 of the meteorological input cadence. Puff-mode time-resolved output samples the
