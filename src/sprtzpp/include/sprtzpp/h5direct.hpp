@@ -1,0 +1,71 @@
+// Sprtz C++ implementation (sprtzpp) - MIT License, clean-room.
+//
+// Parallel compression of chunked NetCDF-4 map variables.
+//
+// NetCDF-C (and the HDF5 filter pipeline under it) compresses every chunk on
+// the calling thread, which makes large NetCDF-CF products the serial
+// (Amdahl) fraction of otherwise OpenMP-parallel runs.  Sprtz products store
+// one horizontal (y, x) map per chunk, so the chunks of a variable are
+// independent.  ``MapWriter`` reopens a file that NetCDF-C has already
+// defined and closed, applies the dataset's own filter pipeline (byte
+// shuffle, then zlib deflate at the dataset's level) to many chunks in
+// parallel with OpenMP, and stores the encoded chunks with HDF5 direct chunk
+// writes in a fixed order.  The encoded bytes are those the HDF5 filters
+// would produce, so the file content (values, layout, metadata) does not
+// depend on the thread count and stays readable by any NetCDF/HDF5 reader.
+//
+// Datasets whose pipeline, chunk shape or element type is not supported are
+// written with ordinary (serial) HDF5 hyperslab writes instead.  Without HDF5
+// at build time ``MapWriter::open`` returns nullptr and callers keep their
+// NetCDF-C code path.
+#pragma once
+
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace sprtzpp::h5direct {
+
+// True when sprtzpp was built with HDF5 direct chunk writes.
+bool available();
+// HDF5 library version ("1.14.6") or "" when unavailable.
+std::string library_version();
+
+class MapWriter {
+ public:
+  // Open ``path`` read-write; nullptr when HDF5 support is unavailable or the
+  // file cannot be opened.  The file must not be open in NetCDF-C.
+  static std::unique_ptr<MapWriter> open(const std::string& path);
+  ~MapWriter();
+  MapWriter(const MapWriter&) = delete;
+  MapWriter& operator=(const MapWriter&) = delete;
+
+  // Write ``n_maps`` consecutive horizontal maps of variable ``var``
+  // (dimensions (d0, ..., dk, y, x), maps indexed in row-major order of the
+  // leading dimensions) starting at flat map index ``first_map``.  ``data``
+  // holds n_maps * ny * nx values.  ``extent0`` grows an unlimited leading
+  // dimension when needed.  Returns false (nothing is guaranteed written) on
+  // HDF5 errors.
+  bool write_maps(const std::string& var, std::size_t first_map, std::size_t n_maps, const double* data, std::size_t extent0);
+  bool write_maps(const std::string& var, std::size_t first_map, std::size_t n_maps, const float* data, std::size_t extent0);
+  // Write a full (small) variable or a hyperslab through the HDF5 pipeline.
+  bool write_slab(const std::string& var, const std::vector<std::size_t>& start, const std::vector<std::size_t>& count,
+                  const double* data);
+  // Flush every completed write to disk.
+  void flush();
+  // Close the file (idempotent).  Returns false on HDF5 errors.
+  bool close();
+
+ private:
+  MapWriter() = default;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Encode one chunk exactly as the HDF5 shuffle (optional) and deflate
+// filters do; exposed for unit tests.  ``level`` < 0 disables deflate.
+std::vector<unsigned char> encode_chunk(const unsigned char* raw, std::size_t n_bytes, std::size_t element_size, bool shuffle,
+                                        int level);
+
+}  // namespace sprtzpp::h5direct

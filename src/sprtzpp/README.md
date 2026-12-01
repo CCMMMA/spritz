@@ -12,7 +12,10 @@ CMake project.
 ## Install
 
 Requirements: CMake 3.18 or newer and a C++17 compiler. NetCDF-C, MPI, OpenMP
-and CUDA are optional and detected automatically.
+and CUDA are optional and detected automatically. When the HDF5 library and
+zlib under NetCDF-C are found, map chunks are compressed in parallel by the
+OpenMP team (`SPRTZPP_ENABLE_HDF5_DIRECT`, `hdf5` line of `sprtzpp doctor`).
+OpenMP scaling is measured in `docs/openmp_scaling.md`.
 
 ```bash
 # Debian/Ubuntu:  sudo apt-get install cmake g++ libnetcdf-dev libopenmpi-dev openmpi-bin

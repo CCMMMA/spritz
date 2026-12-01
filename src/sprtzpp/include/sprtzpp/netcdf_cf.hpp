@@ -8,12 +8,14 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "sprtzpp/datetime.hpp"
 #include "sprtzpp/json.hpp"
+#include "sprtzpp/h5direct.hpp"
 #include "sprtzpp/netcdf.hpp"
 
 namespace sprtzpp {
@@ -99,12 +101,25 @@ class DenseConcentrationWriter {
                            const std::vector<double>* latitude, const std::vector<double>* longitude,
                            const std::vector<double>* surface_altitude, const std::vector<double>* land_cover,
                            const std::map<double, std::string>& datetimes);
+  // Fields are (nz, ny, nx) maps; their chunks are compressed in parallel
+  // (h5direct) when HDF5 is available, otherwise by NetCDF-C.
   void write_time(double time_value, const std::vector<double>& conc, const std::vector<double>& dry,
                   const std::vector<double>& wet, const std::vector<ConcRow>& receptor_rows);
-  void close() { file_.close(); }
+  void close();
+  // True when write_time compresses chunks with the OpenMP team itself.
+  bool parallel_compression() const { return direct_ != nullptr; }
+  ~DenseConcentrationWriter();
+  DenseConcentrationWriter(DenseConcentrationWriter&&) noexcept;
+  DenseConcentrationWriter(const DenseConcentrationWriter&) = delete;
+  DenseConcentrationWriter& operator=(const DenseConcentrationWriter&) = delete;
 
  private:
+  bool write_time_direct(std::size_t ti, const std::vector<double>& conc, const std::vector<double>& dry,
+                         const std::vector<double>& wet, const std::vector<double>& c, const std::vector<double>& d,
+                         const std::vector<double>& w);
+  std::string path_;
   NcFile file_;
+  std::unique_ptr<h5direct::MapWriter> direct_;
   std::vector<double> times_;
   std::size_t nx_, ny_, nz_, npoints_;
 };

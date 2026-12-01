@@ -15,6 +15,10 @@
 #include <exception>
 #include <numeric>
 
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
 #include "sprtzpp/datetime.hpp"
 #include "sprtzpp/geodesy.hpp"
 #include "sprtzpp/log.hpp"
@@ -22,10 +26,33 @@
 #include "sprtzpp/numerics.hpp"
 #include "sprtzpp/parallel.hpp"
 #include "sprtzpp/spritzmet.hpp"
+#include "sprtzpp/profile.hpp"
 
 namespace sprtzpp::spritzmet {
 
 namespace {
+// Enables one level of nested OpenMP teams for the guard's lifetime.
+class NestedTeams {
+ public:
+  explicit NestedTeams(bool enable) {
+#if defined(_OPENMP)
+    previous_ = omp_get_max_active_levels();
+    if (enable && previous_ < 2) omp_set_max_active_levels(2);
+#else
+    (void)enable;
+#endif
+  }
+  ~NestedTeams() {
+#if defined(_OPENMP)
+    omp_set_max_active_levels(previous_);
+#endif
+  }
+  NestedTeams(const NestedTeams&) = delete;
+  NestedTeams& operator=(const NestedTeams&) = delete;
+
+ private:
+  int previous_ = 1;
+};
 
 // _linear_vertical_remap on a (1, nsrc, ny, nx) cube.
 Field linear_vertical_remap(const Field& arr, const std::vector<double>& source_levels, const std::vector<double>& target) {
@@ -444,6 +471,7 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
                  decomposition.c_str(), ranks, workers, n_frames, checkpoint_interval);
   auto load_frame = [&](std::size_t fi) {
     SPRTZ_LOG_INFO("step 2/4 SpritzWRF: loading %s time_index=%ld", frames[fi].first.c_str(), frames[fi].second);
+    profile::ScopedPhase load_phase("spritzmet.load_wrf");
     spritzwrf::WRFField wrf = spritzwrf::load_near_surface_wind(frames[fi].first, frames[fi].second, a.level_index);
     with_vertical_levels(wrf, a.field_z_levels);
     if (!a.json) {
@@ -471,11 +499,20 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
       std::vector<spritzwrf::WRFField> inputs;
       for (std::size_t fi : own) inputs.push_back(load_frame(fi));
       std::vector<LocalMeteorology> computed(own.size());
+      profile::ScopedPhase compute_phase("spritzmet.downscale_frames(wall)");
       const bool was_enabled = par.set_enabled(false);
       std::exception_ptr failure;
       const long long n_own = static_cast<long long>(own.size());
-#pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(workers)) if (workers > 1)
+      // Two-level parallelism: frames over ``workers`` threads spread across
+      // the places, and the threads left over (omp / workers per frame) run
+      // the frame's own kernel loops (Jacobi sweeps, IDW, divergence) in a
+      // nested team.  Every kernel loop is element-independent, so values do
+      // not depend on either level.
+      const int inner = workers > 1 ? std::max(1, omp / static_cast<int>(workers)) : omp;
+      const NestedTeams nested(workers > 1 && inner > 1);
+#pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(workers)) proc_bind(spread) if (workers > 1)
       for (long long j = 0; j < n_own; ++j) {
+        Parallel::set_omp_threads(inner);
         try {
           computed[static_cast<std::size_t>(j)] = downscale_wrf_to_local_grid(inputs[static_cast<std::size_t>(j)], o);
         } catch (...) {
@@ -483,6 +520,7 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
           if (!failure) failure = std::current_exception();
         }
       }
+      compute_phase.stop();
       par.set_enabled(was_enabled);
       if (failure) std::rethrow_exception(failure);
       if (par.enabled()) {
@@ -531,6 +569,7 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
     if (last || (checkpoint_interval > 0 && since_checkpoint >= checkpoint_interval)) {
       // First write creates the product atomically; later checkpoints append
       // only the new frames (O(frames) total I/O) and fall back to a rewrite.
+      profile::ScopedPhase write_phase("spritzmet.write");
       bool appended = false;
       if (!a.json && written > 0) {
         std::vector<LocalMeteorology> tail(items.begin() + static_cast<long>(written), items.end());

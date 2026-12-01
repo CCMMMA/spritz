@@ -12,6 +12,7 @@
 //     OpenMP thread or a CUDA thread that sums puffs in Python order.  Only
 //     rank 0 writes the NetCDF/CSV product.
 #include "sprtzpp/spritz.hpp"
+#include "sprtzpp/profile.hpp"
 
 #include <algorithm>
 #include <future>
@@ -592,9 +593,11 @@ void evaluate_grid_rows(const std::vector<double>& gx, const std::vector<double>
                         const std::vector<cuda::Puff>& puffs, const GPUContext& gpu, std::vector<double>& conc,
                         std::vector<double>& dry, std::vector<double>& wet) {
   const std::size_t nx = gx.size(), nz = levels.size(), nr = rows.size();
-  conc.assign(nr * nz * nx, 0.0);
-  dry.assign(nr * nz * nx, 0.0);
-  wet.assign(nr * nz * nx, 0.0);
+  // Every element is overwritten below, so buffers reused across time steps
+  // are only resized (no serial zero-fill / page faulting per step).
+  conc.resize(nr * nz * nx);
+  dry.resize(nr * nz * nx);
+  wet.resize(nr * nz * nx);
   if (nr == 0) return;
   if (gpu.enabled()) {
     // The kernel produces (nz, nr, nx); reorder into (row, level, x).
@@ -641,25 +644,49 @@ void grid_time_step(const SuiteConfig& config, const std::vector<double>& levels
   auto gx = config.grid.x(), gy = config.grid.y();
   const std::size_t nx = gx.size(), ny = gy.size(), nz = levels.size();
   Range rows = par.partition(ny);
-  std::vector<double> lc, ld, lw;
+  // Rank-local (row, level, x) buffers persist across time steps (this runs
+  // on the main thread only) so large grids are not reallocated, zeroed and
+  // page-faulted serially at every step.
+  static std::vector<double> lc, ld, lw;
+  profile::ScopedPhase eval_phase("spritz.grid_evaluate");
   evaluate_grid_rows(gx, gy, levels, rows, puffs, gpu, lc, ld, lw);
-  std::vector<double> fc(ny * nz * nx, 0.0), fd(fc.size(), 0.0), fw(fc.size(), 0.0);
-  std::copy(lc.begin(), lc.end(), fc.begin() + static_cast<long>(rows.start * nz * nx));
-  std::copy(ld.begin(), ld.end(), fd.begin() + static_cast<long>(rows.start * nz * nx));
-  std::copy(lw.begin(), lw.end(), fw.begin() + static_cast<long>(rows.start * nz * nx));
+  eval_phase.stop();
+  profile::ScopedPhase reorder_phase("spritz.grid_reorder");
+  // A single rank already holds every row; with MPI the rows are gathered
+  // into full-size buffers first.
+  std::vector<double> fc, fd, fw;
+  const std::vector<double>*src_c = &lc, *src_d = &ld, *src_w = &lw;
   if (par.size() > 1) {
+    fc.assign(ny * nz * nx, 0.0);
+    fd.assign(fc.size(), 0.0);
+    fw.assign(fc.size(), 0.0);
+    std::copy(lc.begin(), lc.end(), fc.begin() + static_cast<long>(rows.start * nz * nx));
+    std::copy(ld.begin(), ld.end(), fd.begin() + static_cast<long>(rows.start * nz * nx));
+    std::copy(lw.begin(), lw.end(), fw.begin() + static_cast<long>(rows.start * nz * nx));
     par.gather_rows(fc, ny, nz * nx, rows);
     par.gather_rows(fd, ny, nz * nx, rows);
     par.gather_rows(fw, ny, nz * nx, rows);
+    src_c = &fc;
+    src_d = &fd;
+    src_w = &fw;
   }
-  conc.assign(nz * ny * nx, 0.0);
-  dry.assign(conc.size(), 0.0);
-  wet.assign(conc.size(), 0.0);
-  for (std::size_t r = 0; r < ny; ++r)
+  // Every output element is written by the loop below; callers that reuse
+  // the vectors avoid a serial zero-fill.
+  conc.resize(nz * ny * nx);
+  dry.resize(conc.size());
+  wet.resize(conc.size());
+  const std::vector<double>& sc = *src_c;
+  const std::vector<double>& sd = *src_d;
+  const std::vector<double>& sw = *src_w;
+  // (row, level, x) -> (level, row, x); every output element is written once.
+  const long long nyl = static_cast<long long>(ny);
+#pragma omp parallel for schedule(static)
+  for (long long rl = 0; rl < nyl; ++rl)
     for (std::size_t k = 0; k < nz; ++k)
       for (std::size_t i = 0; i < nx; ++i) {
+        const std::size_t r = static_cast<std::size_t>(rl);
         std::size_t out = (k * ny + r) * nx + i, in = (r * nz + k) * nx + i;
-        double c = fc[in], d = fd[in], w = fw[in];
+        double c = sc[in], d = sd[in], w = sw[in];
         // Mask levels below the DEM and flush denormal-scale noise.
         if (terrain.terrain_m && levels[k] < (*terrain.terrain_m)[r * nx + i]) c = d = w = 0.0;
         conc[out] = c < 1.0e-30 ? 0.0 : c;
@@ -766,6 +793,7 @@ void gather_receptor_values(std::vector<double>& values, std::size_t n_rows, Ran
 std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_path, const std::string& output,
                          const std::string& output_format, const RunOptions& options) {
   auto& par = Parallel::instance();
+  profile::ScopedPhase setup_phase("spritz.setup");
   config.validate();
   Meteo meteo = read_meteorology(meteo_path);
   TerrainFields terrain = terrain_fields_for_grid(options.terrain_input, config);
@@ -793,31 +821,51 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
                      ll ? &lat : nullptr, ll ? &lon : nullptr, terrain.terrain_m ? &*terrain.terrain_m : nullptr,
                      terrain.land_cover ? &*terrain.land_cover : nullptr, output_datetimes(config, times));
     }
-    // The compressed NetCDF write of frame t overlaps the computation of
-    // frame t+1 on a single writer thread; NetCDF calls stay serialized
-    // (one outstanding write) and frames are written in order.
+    // Frames are written in order.  With HDF5 direct chunk writes the writer
+    // compresses a frame's (level, y, x) chunks with the OpenMP team itself,
+    // so frames are written synchronously and no extra thread competes with
+    // the compute team for cores.  Otherwise NetCDF-C compresses serially and
+    // the write of frame t overlaps the computation of frame t+1 on a single
+    // writer thread (one outstanding write; NetCDF calls stay serialized).
+    // A single-threaded run has no team to share the compression with, so
+    // it keeps the overlapped writer thread as well.
+    const bool overlap_writes = writer && (!writer->parallel_compression() || Parallel::omp_threads() == 1);
+    setup_phase.stop();
     std::future<void> pending_write;
+    // Frame buffers are reused by synchronous writes (the overlapped writer
+    // takes ownership of each frame, leaving them empty).
+    std::vector<double> conc, dry, wet;
     for (std::size_t ti = 0; ti < times.size(); ++ti) {
       double t = times[ti];
       auto sdt = sample_datetime(config, t);
+      profile::ScopedPhase puff_phase("spritz.build_puffs");
       auto puffs = build_puffs(config, p, wind, terrain, t, sdt);
-      std::vector<double> conc, dry, wet;
+      puff_phase.stop();
       grid_time_step(config, levels, puffs, terrain, gpu, conc, dry, wet);
       std::vector<ConcRow> point_rows;
       for (const auto& rec : points) point_rows.push_back(receptor_row(rec, t, sdt, false, terrain, config));
       point_values(points, puffs, point_rows);
       rows.insert(rows.end(), point_rows.begin(), point_rows.end());
-      if (writer) {
+      if (writer && !overlap_writes) {
+        profile::ScopedPhase write_phase("spritz.write");
+        writer->write_time(t, conc, dry, wet, point_rows);
+      } else if (writer) {
+        profile::ScopedPhase wait_phase("spritz.write_wait");
         if (pending_write.valid()) pending_write.get();
         pending_write = std::async(std::launch::async,
                                    [&writer, t, c = std::move(conc), d = std::move(dry), w = std::move(wet), pr = point_rows]() {
                                      writer->write_time(t, c, d, w, pr);
                                    });
+        conc.clear();  // moved-from: make the empty state explicit
+        dry.clear();
+        wet.clear();
       }
       log_interval("Spritz Gaussian puff", ti + 1, t);
     }
+    profile::ScopedPhase close_phase("spritz.write_close");
     if (pending_write.valid()) pending_write.get();
     if (writer) writer->close();
+    close_phase.stop();
     par.barrier();
     return rows;
   }

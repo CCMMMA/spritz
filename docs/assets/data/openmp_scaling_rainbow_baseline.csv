@@ -1,0 +1,17 @@
+host,model,threads,median_s,best_s,runs,speedup,efficiency,parity,max_abs_diff,status
+rainbow-baseline,spritzmet,1,30.0683,30.0513,3,1.0,1.0,n/a,nan,0
+rainbow-baseline,spritzmet,2,25.1066,25.0673,3,1.1976,0.5988,ok,0.0,0
+rainbow-baseline,spritzmet,4,22.8892,22.8205,3,1.3136,0.3284,ok,0.0,0
+rainbow-baseline,spritzmet,8,22.7936,22.7767,3,1.3192,0.1649,ok,0.0,0
+rainbow-baseline,particles,1,22.3079,22.2067,3,1.0,1.0,n/a,nan,0
+rainbow-baseline,particles,2,18.3803,18.3174,3,1.2137,0.6068,ok,0.0,0
+rainbow-baseline,particles,4,16.3521,16.3441,3,1.3642,0.3411,ok,0.0,0
+rainbow-baseline,particles,8,15.5303,15.5165,3,1.4364,0.1796,ok,0.0,0
+rainbow-baseline,gaussian,1,21.654,21.6446,3,1.0,1.0,n/a,nan,0
+rainbow-baseline,gaussian,2,14.7075,14.6593,3,1.4723,0.7362,ok,0.0,0
+rainbow-baseline,gaussian,4,11.6559,11.5684,3,1.8578,0.4644,ok,0.0,0
+rainbow-baseline,gaussian,8,9.8338,9.7849,3,2.202,0.2753,ok,0.0,0
+rainbow-baseline,spritzfire,1,4.2524,4.2332,3,1.0,1.0,n/a,nan,0
+rainbow-baseline,spritzfire,2,3.1213,3.1186,3,1.3624,0.6812,ok,0.0,0
+rainbow-baseline,spritzfire,4,2.4713,2.47,3,1.7207,0.4302,ok,0.0,0
+rainbow-baseline,spritzfire,8,2.2489,2.2398,3,1.8909,0.2364,ok,0.0,0

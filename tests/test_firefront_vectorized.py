@@ -132,6 +132,10 @@ def test_firefront_netcdf_has_cf_time_and_coordinates(tmp_path: Path) -> None:
         assert ds["x"][0] == -8000.0 and ds["y"][-1] == 8000.0
         assert abs(float(ds["lat"][80, 80]) - 40.821) < 1e-3
         assert abs(float(ds["lon"][80, 80]) - 14.426) < 1e-3
+        # One (y, x) map per chunk for the snapshot series (both implementations).
+        for name in ("fire_probability", "intensity"):
+            assert ds[name].chunking() == [1, ds.dimensions["y"].size, ds.dimensions["x"].size]
+            assert ds[name].filters()["zlib"] and ds[name].filters()["shuffle"]
 
 
 def test_unreferenced_fire_time_is_cf_epoch_with_comment(tmp_path: Path) -> None:
