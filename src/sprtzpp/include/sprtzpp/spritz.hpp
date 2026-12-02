@@ -74,6 +74,18 @@ struct RunOptions {
   int gpu_device = -1;
 };
 
+// MPI dense NetCDF output without a rank-0 compression bottleneck.
+// True on every rank when rank 0's dense writer stores pre-encoded chunks
+// (collective; ``writer`` is only non-null on rank 0).
+bool broadcast_encoded_writes(const DenseConcentrationWriter* writer);
+// Encode the field maps this rank owns with the dense variables' filter
+// pipeline and concatenate them on rank 0 as ``chunks[v][k]`` (collective).
+// ``maps`` lists (m, data) with map index m = 3 k + v (v = 0 concentration,
+// 1 dry flux, 2 wet flux) and ``map_values`` values per map; every map index
+// must be owned by exactly one rank.  Other ranks receive nothing.
+void encode_and_gather_field_maps(const std::vector<std::pair<std::size_t, const double*>>& maps, std::size_t map_values,
+                                  std::size_t nz, std::vector<std::vector<unsigned char>> (&chunks)[3]);
+
 std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_path, const std::string& output,
                          const std::string& output_format, const RunOptions& options);
 

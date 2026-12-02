@@ -167,6 +167,13 @@ implementations unless noted:
     5.26 s with the sequential stream), SpritzMet 5.1× (5.75 s, against
     6.83 s) and SpritzFire 1.24 s (against 1.61 s); see
     [openmp_scaling.md](openmp_scaling.md).
+12. **Multi-node MPI** (C++): exact MPI splits for the particle and fire
+    models, output maps compressed by all ranks and stored with HDF5 direct
+    chunk writes, shape-only SpritzMet frames, a deferred SpritzFire rate of
+    spread reduction and a start-up fix (CUDA stubs off the run-time path).
+    On two 32-core PurpleJeans nodes, 64 processes run the particle model
+    11.1×, the Gaussian model 9.1× and SpritzMet 9.0× faster than one; see
+    [mpi_scaling.md](mpi_scaling.md).
 
 ## Tuning guide
 

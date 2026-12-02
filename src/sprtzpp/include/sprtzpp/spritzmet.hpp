@@ -5,6 +5,7 @@
 // equivalent to ``sprtz.models.spritzmet``.
 #pragma once
 
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -68,12 +69,34 @@ struct DownscaleOptions {
 
 // Returns the full product on rank 0 (other ranks receive an empty grid).
 LocalMeteorology downscale_wrf_to_local_grid(const spritzwrf::WRFField& wrf, const DownscaleOptions& options);
+// Map chunks of the time-dependent (y, x)-mapped product variables already
+// encoded with the NetCDF filter pipeline (shuffle + deflate at the product
+// deflate level), keyed by variable, maps in (time, z) row-major order.
+// MPI ranks encode the frames they computed, so rank 0 only stores chunks.
+using EncodedMaps = std::map<std::string, std::vector<std::vector<unsigned char>>>;
+// Encode every map of the time-dependent product variables of ``met``
+// (OpenMP over maps); empty when HDF5 direct writes are unavailable.
+EncodedMaps encode_product_maps(const LocalMeteorology& met, int deflate_level);
+// True when every time-dependent product variable of an (ny, nx) grid is
+// stored one map per chunk, i.e. encode_product_maps covers all of them.
+bool product_maps_chunked(std::size_t ny, std::size_t nx);
+// Byte serialisation of EncodedMaps for MPI transfer.
+std::string pack_encoded_maps(const EncodedMaps& maps);
+EncodedMaps unpack_encoded_maps(const std::string& text);
+
 // deflate_level: zlib level 0..9 of every NetCDF variable (0 disables it).
-std::string write_local_meteorology(const std::string& path, const LocalMeteorology& met, bool prefer_netcdf, int deflate_level = 4);
+// ``encoded`` (optional) holds pre-encoded chunks of every frame of ``met``.
+// With ``encoded`` the time-dependent fields of ``met`` may be shape-only
+// (empty data, MPI frames whose maps arrived encoded); writing fails with
+// DataFormatError if such a field would then need its raw values.
+std::string write_local_meteorology(const std::string& path, const LocalMeteorology& met, bool prefer_netcdf, int deflate_level = 4,
+                                    const EncodedMaps* encoded = nullptr);
 // Append the frames of ``met`` to a product written by write_local_meteorology
 // that already holds ``start`` frames; returns false (file untouched) when
-// appending is not possible and the caller must rewrite the product.
-bool append_local_meteorology(const std::string& path, const LocalMeteorology& met, std::size_t start, const std::string& source);
+// appending is not possible and the caller must rewrite the product.  The
+// mapped variables are written with parallel (or pre-encoded) chunks.
+bool append_local_meteorology(const std::string& path, const LocalMeteorology& met, std::size_t start, const std::string& source,
+                              int deflate_level = 4, const EncodedMaps* encoded = nullptr);
 
 // Use-case 01 orchestration (``usecases/common/wind_downscaling_cli.py``).
 struct WindWorkflowOptions {

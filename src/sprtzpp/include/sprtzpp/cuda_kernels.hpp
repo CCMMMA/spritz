@@ -52,6 +52,7 @@ struct FireStepArgs {
   int ros_model_wang;
   std::uint64_t seed, step;
   int row0 = 0, row1 = -1;  // active rows; row1 < 0 means all rows
+  std::uint64_t real_offset = 0;  // global index of the first realization (MPI split)
 };
 bool fire_ca_step(const FireStepArgs& args);
 

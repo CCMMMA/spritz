@@ -2030,3 +2030,16 @@ def test_high_resolution_wind_streamed_frame_remaps_all_wrf_levels() -> None:
     np.testing.assert_allclose(remapped.u[0, 1], 30.0)
     np.testing.assert_allclose(remapped.v[0, 1], 3.0)
     assert remapped.metadata["vertical_level_remapping"] == "linear_interpolation_from_wrf_levels"
+
+
+def test_frame_decomposition_prefers_frames_with_coupled_physics() -> None:
+    """``rows`` parallelises IDW only; with mass consistency whole frames win."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "usecases" / "common"))
+    module = importlib.import_module("wind_downscaling_cli")
+    resolve = module._frame_decomposition
+    assert resolve("auto", 24, 16) == "frames"
+    assert resolve("auto", 24, 64) == "rows"
+    assert resolve("auto", 24, 64, coupled_physics=True) == "frames"
+    assert resolve("auto", 1, 64, coupled_physics=True) == "rows"
+    assert resolve("rows", 24, 4, coupled_physics=True) == "rows"
+    assert resolve("bogus", 2, 8, coupled_physics=True) == "frames"

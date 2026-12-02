@@ -51,6 +51,14 @@ class MapWriter {
   // HDF5 errors.
   bool write_maps(const std::string& var, std::size_t first_map, std::size_t n_maps, const double* data, std::size_t extent0);
   bool write_maps(const std::string& var, std::size_t first_map, std::size_t n_maps, const float* data, std::size_t extent0);
+  // Store float64 (``element_size`` 8) or float32 (4) maps whose chunks
+  // were already encoded with encode_chunk(raw, bytes, element_size,
+  // shuffle, level), e.g. on other MPI ranks.  Returns false (nothing
+  // written) unless the dataset has that element type and is map-chunked
+  // with exactly that [shuffle] + [deflate level] pipeline; callers then
+  // fall back to write_maps with the raw values.
+  bool write_encoded(const std::string& var, std::size_t first_map, const std::vector<std::vector<unsigned char>>& chunks,
+                     std::size_t extent0, bool shuffle, int level, std::size_t element_size = sizeof(double));
   // Write a full (small) variable or a hyperslab through the HDF5 pipeline.
   bool write_slab(const std::string& var, const std::vector<std::size_t>& start, const std::vector<std::size_t>& count,
                   const double* data);

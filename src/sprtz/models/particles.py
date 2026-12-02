@@ -294,7 +294,16 @@ def simulate_particles(
 
     gpu = get_gpu_context(gpu_backend or str(config.run.get("gpu_backend", "numpy")), rank=ctx.rank)
     xp = gpu.xp
-    local_sources = [(i, config.sources[i]) for i in ctx.partition(len(config.sources))]
+    # MPI work split.  NumPy streams: each rank owns whole sources and the
+    # rank partials are summed on rank 0.  Parallel streams: every block of
+    # particles draws from its own spawned stream, so each rank advects a
+    # contiguous range of the blocks of every source; the particle states are
+    # then gathered in block order and rank 0 tallies them exactly as a
+    # serial run (bit-identical for any number of ranks).
+    block_split = parallel_rng and ctx.size > 1
+    local_sources = (
+        list(enumerate(config.sources)) if block_split else [(i, config.sources[i]) for i in ctx.partition(len(config.sources))]
+    )
     times = output_times(config)
     rows: list[dict[str, float | str]] = []
     dense_writer: DenseConcentrationWriter | None = None
@@ -356,16 +365,24 @@ def simulate_particles(
             rng = np.random.default_rng(seed_i)
             count = max(1, int(round(n_particles * src.emission_rate / total_emission)))
             streams = particle_block_streams(seed_i, count, rng_block) if parallel_rng else []
+            # Particles [first, first + n_local) of this source live on this
+            # rank: all of them, or the rank's contiguous range of blocks.
+            first, n_local = 0, count
+            if block_split:
+                owned = ctx.partition(len(streams))
+                streams = [streams[b] for b in owned]
+                first = streams[0][0] if streams else 0
+                n_local = (streams[-1][1] - first) if streams else 0
             if parallel_rng:
                 # Parallel RNG mode: each fixed block draws travel, initial z
                 # and the optional x/y spread from its own spawned stream.
                 grng = None
-                travel_h = np.empty(count, dtype=float)
-                pz_h = np.empty(count, dtype=float)
-                px_h = np.full(count, src.x, dtype=float)
-                py_h = np.full(count, src.y, dtype=float)
-                for lo, hi, block_rng in streams:
-                    n = hi - lo
+                travel_h = np.empty(n_local, dtype=float)
+                pz_h = np.empty(n_local, dtype=float)
+                px_h = np.full(n_local, src.x, dtype=float)
+                py_h = np.full(n_local, src.y, dtype=float)
+                for b_lo, b_hi, block_rng in streams:
+                    lo, hi, n = b_lo - first, b_hi - first, b_hi - b_lo
                     travel_h[lo:hi] = block_rng.uniform(0.0, sample_window, n)
                     pz_h[lo:hi] = source_ground_asl + release_height_agl + block_rng.normal(0.0, sigma_z, n)
                     if src.width > 0 or src.length > 0:
@@ -423,7 +440,7 @@ def simulate_particles(
                 downwash=bool(config.run.get("stack_tip_downwash", True)),
             )
             pz += xp.asarray(plume_heights) - (source_ground_asl + release_height_agl)
-            boundary_weights = xp.ones(count)
+            boundary_weights = xp.ones(n_local)
             for step in range(advection_steps):
                 current_time = release_time + (step + 0.5) * step_dt
                 u_step, v_step = wind_sampler.sample(
@@ -435,8 +452,9 @@ def simulate_particles(
                 if parallel_rng:
                     # Per block and step: dx, dy, dz from the block's stream.
                     step_dt_host = gpu.asnumpy(step_dt)
-                    draws = np.empty((3, count), dtype=float)
-                    for lo, hi, block_rng in streams:
+                    draws = np.empty((3, n_local), dtype=float)
+                    for b_lo, b_hi, block_rng in streams:
+                        lo, hi = b_lo - first, b_hi - first
                         scale_dt = step_dt_host[lo:hi]
                         draws[0, lo:hi] = block_rng.normal(0.0, np.sqrt(2.0 * kx * scale_dt), hi - lo)
                         draws[1, lo:hi] = block_rng.normal(0.0, np.sqrt(2.0 * ky * scale_dt), hi - lo)
@@ -458,7 +476,7 @@ def simulate_particles(
                     pz = pz - float(src.settling_velocity) * step_dt
                 pz, _boundary_mass = _apply_vertical_boundary(
                     pz,
-                    xp.ones(count),
+                    xp.ones(n_local),
                     ground_m=0.0,
                     top_m=top_m,
                     ground_policy=vertical_boundary,
@@ -484,6 +502,13 @@ def simulate_particles(
             py_np = gpu.asnumpy(py)
             pz_np = gpu.asnumpy(pz)
             weights_np = gpu.asnumpy(weights)
+            if block_split:
+                # Rank-order (= block-order) concatenation restores the serial
+                # particle arrays; rank 0 alone tallies them.
+                parts = ctx.allgather(np.stack([px_np, py_np, pz_np, weights_np]) if n_local else np.empty((4, 0)))
+                px_np, py_np, pz_np, weights_np = np.concatenate(parts, axis=1)
+                if not ctx.is_root:
+                    continue
             particle_mass = src.emission_rate * sample_window / count
             point_volume = max(np.pi * receptor_radius**2 * max(sigma_z, 1.0), 1.0)
             for rec in point_receptors:
@@ -518,7 +543,7 @@ def simulate_particles(
                                 local_values[rec_id]["dry_flux"] += value * max(src.deposition_velocity, 0.0)
                                 local_values[rec_id]["wet_flux"] += value * (max(src.wet_scavenging, 0.0) + washout_rate)
         gathered = ctx.allgather(local_values)
-        if ctx.size > 1 and field_concentration is not None and field_dry_flux is not None and field_wet_flux is not None:
+        if ctx.size > 1 and not block_split and field_concentration is not None and field_dry_flux is not None and field_wet_flux is not None:
             # Sum rank partials on rank 0 in rank order (0.0 + rank0 + rank1 + ...),
             # the same reduction order used for receptor values.
             partials = ctx.gather((field_concentration, field_dry_flux, field_wet_flux))

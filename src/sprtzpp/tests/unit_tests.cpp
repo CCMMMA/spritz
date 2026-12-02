@@ -74,6 +74,12 @@ static void test_json() {
   CHECK(py_float_repr(0.1) == "0.1");
   CHECK(py_float_repr(1e-30) == "1e-30");
   CHECK(py_float_repr(100.0) == "100.0");
+  // Shortest round-trip digits, also with the snprintf fallback of old compilers.
+  CHECK(py_float_repr(1.0 / 3.0) == "0.3333333333333333");
+  CHECK(py_float_repr(5e-324) == "5e-324");
+  CHECK(py_float_repr(1.7976931348623157e308) == "1.7976931348623157e+308");
+  CHECK(py_float_repr(9.5367431640625e-07) == "9.5367431640625e-07");
+  CHECK(py_float_repr(-123456789.125) == "-123456789.125");
 }
 
 static void test_geodesy() {
@@ -256,12 +262,42 @@ static void test_h5direct_read() {
   std::filesystem::remove(path);
 }
 
+static void test_encoded_maps_roundtrip() {
+  // MPI transfer of pre-encoded SpritzMet chunks keeps every byte.
+  sprtzpp::spritzmet::EncodedMaps maps;
+  maps["eastward_wind"] = {{1, 2, 3}, {}, {255, 0}};
+  maps["U10M"] = {{7}};
+  auto back = sprtzpp::spritzmet::unpack_encoded_maps(sprtzpp::spritzmet::pack_encoded_maps(maps));
+  CHECK(back == maps);
+}
+
+static void test_fire_step_count() {
+  // Idle MPI ranks take part in exactly the ROS reductions of run(): one per
+  // step whose intensity is read, plus the result when the last is not.
+  for (double interval : {900.0, 7.0, 1e9}) {
+    sprtzpp::FireConfig cfg;
+    cfg.realizations = 1;
+    cfg.rng_mode = "parallel";
+    cfg.t_max_seconds = 1234.0;
+    cfg.output_interval_seconds = interval;
+    sprtzpp::spritzfire::FireFront front(std::vector<float>(9, 0.0f), std::vector<std::int8_t>(9, 3), 3, 3, cfg, 30.0);
+    std::size_t calls = 0;
+    front.set_ros_reducer([&calls](std::vector<float>&) { ++calls; });
+    front.run(std::vector<float>(9, 5.0f), std::vector<float>(9, 1.0f), nullptr, 0.0, false);
+    CHECK(calls == front.ros_reduction_count(0.0));
+    CHECK(calls > 0);
+    CHECK(calls <= front.step_count(0.0) + 1);
+  }
+}
+
 int main() {
   log::configure(false);
   test_rng();
   test_numerics();
   test_datetime();
   test_json();
+  test_encoded_maps_roundtrip();
+  test_fire_step_count();
   test_geodesy();
   test_physics();
   test_fire();

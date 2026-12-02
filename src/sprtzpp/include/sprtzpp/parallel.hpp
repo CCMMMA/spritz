@@ -47,6 +47,20 @@ class Parallel {
   // In-place sum across ranks (all ranks receive the result).
   void allreduce_sum(std::vector<double>& values) const;
   void allreduce_sum(std::vector<unsigned char>& values) const;
+  // In-place element-wise maximum across ranks (order-free, hence exact).
+  void allreduce_max(float* values, std::size_t n) const;
+  void allreduce_max(long long* values, std::size_t n) const;
+  // In-place variable-size gathers: rank r owns full[displ(r), displ(r) + counts[r])
+  // with displ the prefix sum of counts; every rank / only rank 0 receives all.
+  void allgatherv(std::vector<double>& full, const std::vector<std::size_t>& counts) const;
+  void gatherv(std::vector<double>& full, const std::vector<std::size_t>& counts) const;
+  // Concatenation of every rank's ``mine`` in rank order on rank 0 (sizes
+  // per rank in ``counts``); other ranks receive nothing.
+  std::vector<double> gather_concat(const std::vector<double>& mine, std::vector<std::size_t>* counts = nullptr) const;
+  // Personalised exchange: send[displ(r), displ(r) + send_counts[r]) goes to
+  // rank r; the result concatenates the received segments in rank order.
+  std::vector<double> alltoallv(const std::vector<double>& send, const std::vector<std::size_t>& send_counts,
+                                std::vector<std::size_t>* recv_counts = nullptr) const;
   // Gather contiguous row blocks [start, stop) * row_len onto every rank / root.
   void allgather_rows(std::vector<double>& full, std::size_t n_rows, std::size_t row_len, Range local) const;
   void gather_rows(std::vector<double>& full, std::size_t n_rows, std::size_t row_len, Range local) const;

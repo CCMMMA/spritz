@@ -91,6 +91,13 @@ a clean-room CALPUFF-style binary concentration export with the same horizontal,
 vertical, and temporal axes as NetCDF-CF output. NetCDF-CF remains the canonical
 Sprtz interchange.
 
+Parallel execution: with the default `numpy` streams MPI ranks own whole
+sources. With `run.particle_rng_mode = "parallel"` the particles of every
+source are cut into fixed blocks with their own spawned streams, and both
+OpenMP threads and MPI ranks split the blocks; the MPI tally keeps the serial
+particle order, so products are bit-identical to a serial run for any number
+of ranks (`docs/parallelization.md`, `docs/mpi_scaling.md`).
+
 Scientific scope: this is an interoperability-ready particle module for teaching, sensitivity tests, and migration scaffolding. Operational use needs independent validation and a documented acceptance envelope.
 
 ## References

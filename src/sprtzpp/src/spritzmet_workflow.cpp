@@ -13,6 +13,8 @@
 #include <cctype>
 #include <cmath>
 #include <exception>
+#include <iterator>
+#include <optional>
 #include <numeric>
 
 #if defined(_OPENMP)
@@ -21,6 +23,7 @@
 
 #include "sprtzpp/datetime.hpp"
 #include "sprtzpp/geodesy.hpp"
+#include "sprtzpp/h5direct.hpp"
 #include "sprtzpp/log.hpp"
 #include "sprtzpp/netcdf.hpp"
 #include "sprtzpp/numerics.hpp"
@@ -180,7 +183,17 @@ void with_vertical_levels(spritzwrf::WRFField& wrf, const std::optional<std::vec
 // a serial insert).
 void concat_all(Field& out, const std::vector<const Field*>& parts) {
   std::size_t total = 0, nt = 0;
-  for (const Field* p : parts) total += p->data.size(), nt += p->shape[0];
+  bool shape_only = false;  // a frame whose maps arrived encoded (no data)
+  for (const Field* p : parts) {
+    total += p->data.size(), nt += p->shape[0];
+    shape_only = shape_only || p->data.empty();
+  }
+  if (shape_only) {
+    out.shape = parts.front()->shape;
+    out.shape[0] = nt;
+    out.data.clear();
+    return;
+  }
   std::vector<double> data(total);
   std::vector<std::size_t> starts;
   std::size_t at = 0;
@@ -202,28 +215,40 @@ void concat_all(Field& out, const std::vector<const Field*>& parts) {
   out.data = std::move(data);
 }
 
-std::string resolve_frame_decomposition(const std::string& requested, std::size_t n_frames, std::size_t ranks) {
+std::string resolve_frame_decomposition(const std::string& requested, std::size_t n_frames, std::size_t ranks, bool coupled_physics) {
   std::string mode = requested;
   std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   // Other decomposition names accepted by the shared CLI map to auto.
   if (mode != "frames" && mode != "rows") mode = "auto";
-  if (mode == "auto") return n_frames >= ranks ? "frames" : "rows";
+  // ``rows`` parallelises only the IDW stage: the row-coupled wind physics
+  // (mass consistency, shear) runs on the gathered field on rank 0.  With
+  // that physics enabled whole frames are faster even when some ranks idle.
+  if (mode == "auto") return n_frames >= ranks || (coupled_physics && n_frames > 1) ? "frames" : "rows";
   return mode;
 }
 
 // Frame transfer for the MPI frame decomposition: a JSON header (metadata,
 // strings and field shapes) plus one contiguous double payload.
-void pack_field(Json& fields, std::vector<double>& payload, const std::string& name, const Field& f) {
+// ``values`` false sends the shape only (the maps travel encoded).
+void pack_field(Json& fields, std::vector<double>& payload, const std::string& name, const Field& f, bool values) {
   Json entry = Json::object();
   entry.set("name", name);
   Json shape = Json::array();
   for (std::size_t n : f.shape) shape.push_back(Json(static_cast<long long>(n)));
   entry.set("shape", shape);
+  if (!values) entry.set("values", false);
   fields.push_back(entry);
-  payload.insert(payload.end(), f.data.begin(), f.data.end());
+  if (values) payload.insert(payload.end(), f.data.begin(), f.data.end());
 }
 
-std::string pack_frame(const LocalMeteorology& m, std::vector<double>& payload) {
+// Drop the time-dependent field values of a frame whose maps are encoded.
+void drop_field_values(LocalMeteorology& m) {
+  for (Field* f : {&m.u, &m.v, &m.precipitation_rate}) std::vector<double>().swap(f->data);
+  for (auto* f : {&m.u10m, &m.v10m, &m.temperature_2m_c, &m.relative_humidity_2m})
+    if (*f) std::vector<double>().swap((*f)->data);
+}
+
+std::string pack_frame(const LocalMeteorology& m, std::vector<double>& payload, bool values = true) {
   Json h = Json::object();
   h.set("nx", static_cast<long long>(m.nx));
   h.set("ny", static_cast<long long>(m.ny));
@@ -239,13 +264,13 @@ std::string pack_frame(const LocalMeteorology& m, std::vector<double>& payload) 
   const std::size_t plane = m.x.size();
   for (const auto* pair : {&m.x, &m.y, &m.latitude, &m.longitude}) payload.insert(payload.end(), pair->begin(), pair->end());
   h.set("plane", static_cast<long long>(plane));
-  pack_field(fields, payload, "u", m.u);
-  pack_field(fields, payload, "v", m.v);
-  pack_field(fields, payload, "precipitation_rate", m.precipitation_rate);
-  if (m.u10m) pack_field(fields, payload, "u10m", *m.u10m);
-  if (m.v10m) pack_field(fields, payload, "v10m", *m.v10m);
-  if (m.temperature_2m_c) pack_field(fields, payload, "temperature_2m_c", *m.temperature_2m_c);
-  if (m.relative_humidity_2m) pack_field(fields, payload, "relative_humidity_2m", *m.relative_humidity_2m);
+  pack_field(fields, payload, "u", m.u, values);
+  pack_field(fields, payload, "v", m.v, values);
+  pack_field(fields, payload, "precipitation_rate", m.precipitation_rate, values);
+  if (m.u10m) pack_field(fields, payload, "u10m", *m.u10m, values);
+  if (m.v10m) pack_field(fields, payload, "v10m", *m.v10m, values);
+  if (m.temperature_2m_c) pack_field(fields, payload, "temperature_2m_c", *m.temperature_2m_c, values);
+  if (m.relative_humidity_2m) pack_field(fields, payload, "relative_humidity_2m", *m.relative_humidity_2m, values);
   h.set("fields", fields);
   return h.dump(-1, false);
 }
@@ -280,9 +305,12 @@ LocalMeteorology unpack_frame(const std::string& header, const std::vector<doubl
       f.shape.push_back(static_cast<std::size_t>(d.as_int()));
       n *= f.shape.back();
     }
-    if (off + n > payload.size()) throw DataFormatError("truncated MPI frame payload");
-    f.data.assign(payload.begin() + static_cast<long>(off), payload.begin() + static_cast<long>(off + n));
-    off += n;
+    const Json* values = entry.find("values");
+    if (!values || values->as_bool()) {
+      if (off + n > payload.size()) throw DataFormatError("truncated MPI frame payload");
+      f.data.assign(payload.begin() + static_cast<long>(off), payload.begin() + static_cast<long>(off + n));
+      off += n;
+    }
     const std::string name = entry.at("name").as_string();
     if (name == "u") m.u = std::move(f);
     else if (name == "v") m.v = std::move(f);
@@ -506,7 +534,7 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
   //   rows:   every frame is split by target rows across ranks (IDW only).
   const std::size_t n_frames = frames.size();
   const std::size_t ranks = static_cast<std::size_t>(par.size());
-  std::string decomposition = resolve_frame_decomposition(a.decomposition, n_frames, ranks);
+  std::string decomposition = resolve_frame_decomposition(a.decomposition, n_frames, ranks, o.physics.has_value());
   const int omp = Parallel::omp_threads();
   std::size_t workers = 1;
   // OpenMP over frames, capped at the frames each rank owns (ceil) as in
@@ -534,6 +562,13 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
     return wrf;
   };
   std::vector<LocalMeteorology> items;
+  // MPI frames: each rank encodes the map chunks of the frames it computed
+  // (the NetCDF filter pipeline), so rank 0 stores chunks instead of
+  // compressing every frame itself.  Aligned with ``items``.
+  const bool encode_on_ranks = par.enabled() && decomposition == "frames" && !a.json && !a.temporal_resolution_s &&
+                               h5direct::available() && netcdf_available();
+  std::vector<std::optional<EncodedMaps>> items_encoded;
+  std::vector<EncodedMaps> batch_encoded;
   std::optional<LocalMeteorology> previous;
   long since_checkpoint = 0;
   std::size_t written = 0;
@@ -598,7 +633,16 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
         // Rank 0 receives every other rank's frames in slot order.
         const int tag = 7100;
         if (par.is_root()) {
-          for (auto& f : computed) batch_frames.push_back(std::move(f));
+          batch_encoded.clear();
+          for (auto& f : computed) {
+            if (encode_on_ranks) {
+              profile::ScopedPhase encode_phase("spritzmet.encode_chunks");
+              batch_encoded.push_back(encode_product_maps(f, a.netcdf_deflate_level));
+              if (product_maps_chunked(f.ny, f.nx)) drop_field_values(f);
+            }
+            batch_frames.push_back(std::move(f));
+          }
+          profile::ScopedPhase receive_phase("spritzmet.receive_frames");
           for (std::size_t fi = batch_start + workers; fi < batch_stop; ++fi) {
             int source = static_cast<int>((fi - batch_start) / workers);
             std::string header;
@@ -606,13 +650,27 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
             par.recv(header, source, tag);
             par.recv(payload, source, tag);
             batch_frames.push_back(unpack_frame(header, payload));
+            if (encode_on_ranks) {
+              std::string chunks;
+              par.recv(chunks, source, tag);
+              batch_encoded.push_back(unpack_encoded_maps(chunks));
+            }
           }
         } else {
           for (const auto& f : computed) {
+            // With every map encoded here, rank 0 needs only the frame's
+            // shapes and metadata, not its raw field values.
+            const bool values = !(encode_on_ranks && product_maps_chunked(f.ny, f.nx));
             std::vector<double> payload;
-            std::string header = pack_frame(f, payload);
+            std::string header = pack_frame(f, payload, values);
+            std::string chunks;
+            if (encode_on_ranks) {
+              profile::ScopedPhase encode_phase("spritzmet.encode_chunks");
+              chunks = pack_encoded_maps(encode_product_maps(f, a.netcdf_deflate_level));
+            }
             par.send(header, 0, tag);
             par.send(payload, 0, tag);
+            if (encode_on_ranks) par.send(chunks, 0, tag);
           }
         }
         for (auto& f : batch_frames) f.metadata.set("parallel", "mpi-frames");
@@ -625,10 +683,12 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
       if (par.is_root()) batch_frames.push_back(std::move(frame));
     }
     if (!par.is_root()) continue;
-    for (auto& frame : batch_frames) {
+    for (std::size_t bf = 0; bf < batch_frames.size(); ++bf) {
+      auto& frame = batch_frames[bf];
       if (!a.temporal_resolution_s) {
         // No temporal downscaling: the previous frame is never needed.
         items.push_back(std::move(frame));
+        items_encoded.push_back(bf < batch_encoded.size() ? std::optional<EncodedMaps>(std::move(batch_encoded[bf])) : std::nullopt);
         continue;
       }
       if (previous) {
@@ -646,17 +706,40 @@ int run_wind_workflow(const WindWorkflowOptions& a) {
       // First write creates the product atomically; later checkpoints append
       // only the new frames (O(frames) total I/O) and fall back to a rewrite.
       profile::ScopedPhase write_phase("spritzmet.write");
+      // Pre-encoded chunks of frames [from, items.size()) in frame order,
+      // when every one of them has them.
+      auto encoded_from = [&](std::size_t from) -> std::optional<EncodedMaps> {
+        if (items_encoded.size() != items.size()) return std::nullopt;
+        EncodedMaps merged;
+        for (std::size_t i = from; i < items.size(); ++i) {
+          if (!items_encoded[i]) return std::nullopt;
+          for (auto& [name, chunks] : *items_encoded[i]) {
+            auto& dst = merged[name];
+            dst.insert(dst.end(), std::make_move_iterator(chunks.begin()), std::make_move_iterator(chunks.end()));
+          }
+        }
+        return merged;
+      };
       bool appended = false;
       if (!a.json && written > 0) {
         std::vector<LocalMeteorology> tail(items.begin() + static_cast<long>(written), items.end());
         std::string source;
         for (std::size_t i = 0; i < items.size(); ++i) source += (i ? ";" : "") + items[i].source;
-        appended = append_local_meteorology(a.output, tail.size() > 1 ? combine(tail) : tail.front(), written, source);
+        auto enc = encoded_from(written);
+        profile::ScopedPhase combine_phase("spritzmet.combine");
+        LocalMeteorology joined = tail.size() > 1 ? combine(tail) : tail.front();
+        combine_phase.stop();
+        appended = append_local_meteorology(a.output, joined, written, source, a.netcdf_deflate_level, enc ? &*enc : nullptr);
       }
       if (!appended) {
+        profile::ScopedPhase combine_phase("spritzmet.combine");
         LocalMeteorology partial = items.size() > 1 ? combine(items) : items.front();
-        write_local_meteorology(a.output, partial, !a.json, a.netcdf_deflate_level);
+        combine_phase.stop();
+        auto enc = written == 0 ? encoded_from(0) : std::nullopt;
+        write_local_meteorology(a.output, partial, !a.json, a.netcdf_deflate_level, enc ? &*enc : nullptr);
       }
+      // Encoded chunks are consumed once stored.
+      for (std::size_t i = written; i < items_encoded.size(); ++i) items_encoded[i].reset();
       written = items.size();
       since_checkpoint = 0;
       SPRTZ_LOG_INFO("step 4/4 output: persisted completed time frame %zu/%zu to %s", batch_stop, n_frames, a.output.c_str());

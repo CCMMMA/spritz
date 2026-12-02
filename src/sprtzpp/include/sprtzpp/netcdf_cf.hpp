@@ -107,6 +107,17 @@ class DenseConcentrationWriter {
   // (h5direct) when HDF5 is available, otherwise by NetCDF-C.
   void write_time(double time_value, const std::vector<double>& conc, const std::vector<double>& dry,
                   const std::vector<double>& wet, const std::vector<ConcRow>& receptor_rows);
+  // Encode one (ny, nx) float64 field map exactly as the dense field
+  // variables' filter pipeline (byte shuffle + deflate) stores it.  MPI ranks
+  // use it to compress the maps they own before sending them to rank 0.
+  static std::vector<unsigned char> encode_field_map(const double* map, std::size_t n_values);
+  // Store time step ``time_value`` from field maps that are already encoded
+  // with encode_field_map: ``chunks[v][k]`` is level k of concentration_field
+  // (v = 0), dry_flux_field (1) and wet_flux_field (2).  Returns false, with
+  // nothing written, when direct chunk writes are unavailable; the caller
+  // then sends raw values to write_time.
+  bool write_time_encoded(double time_value, const std::vector<std::vector<unsigned char>> (&chunks)[3],
+                          const std::vector<ConcRow>& receptor_rows);
   void close();
   // True when write_time compresses chunks with the OpenMP team itself.
   bool parallel_compression() const { return direct_ != nullptr; }
@@ -116,6 +127,8 @@ class DenseConcentrationWriter {
   DenseConcentrationWriter& operator=(const DenseConcentrationWriter&) = delete;
 
  private:
+  std::size_t time_index(double time_value) const;
+  bool write_receptor_slabs(std::size_t ti, const std::vector<ConcRow>& receptor_rows);
   bool write_time_direct(std::size_t ti, const std::vector<double>& conc, const std::vector<double>& dry,
                          const std::vector<double>& wet, const std::vector<double>& c, const std::vector<double>& d,
                          const std::vector<double>& w);

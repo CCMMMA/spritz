@@ -51,7 +51,7 @@ their products or leaves them to the Python suite:
 | JSON / CSV | Same keys and layout; floats are written with the shortest round-trip representation, matching Python `repr`. |
 | Random numbers | NumPy-identical `SeedSequence` + `PCG64` + ziggurat normal/exponential samplers, so seeded particle and fire products are bit-identical on glibc platforms. |
 | Floating point | Built with `-ffp-contract=off` and `-fno-fast-math` (`-fmad=false` for CUDA); NumPy pairwise summation and float32 promotion rules are reproduced. |
-| MPI | Initialised only under a launcher (`mpiexec`, `srun`); only rank 0 writes shared files; MPI output equals serial output. |
+| MPI | Initialised only under a launcher (`mpiexec`, `srun`); only rank 0 writes shared files; MPI output equals serial output. With the order-independent streams (`fire.rng_mode`, `run.particle_rng_mode` = `"parallel"`) the stochastic models are bit-identical to serial runs for any rank count; the documented exception is a SpritzFire MPI run in the default `numpy` mode, whose realization blocks draw from `seed + rank`. |
 
 Fire runs offer one opt-in extension: `"rng_mode": "parallel"` in the `fire`
 section of the configuration (`fire.rng_mode`, default `"numpy"`). It replaces the single sequential random stream with a
@@ -154,6 +154,25 @@ CC=$GCC14/bin/x86_64-conda-linux-gnu-gcc CXX=$GCC14/bin/x86_64-conda-linux-gnu-g
 Do not mix a system GCC 8 CUDA host compiler with a newer C++ compiler: the
 old `libstdc++` on the CUDA implicit link path lacks `std::filesystem`.
 
+GCC 8 builds (for example GCC 8.5 with an Open MPI 5 module on an HPC
+cluster) are supported. GCC 8 keeps `std::filesystem` in a separate library,
+so CMake links `stdc++fs` for GCC < 9.1. GCC 8 has no floating-point
+`std::to_chars`; a configure-time check (`SPRTZPP_HAVE_FP_TO_CHARS`) then
+selects a fallback that formats floats with the shortest `%.*e` precision
+that round-trips through `strtod`, which gives the same shortest
+representation as Python `repr`. When NetCDF-C and HDF5 come from a conda
+environment, two details matter. First, point `CMAKE_PREFIX_PATH` at a
+directory that holds only the NetCDF/HDF5/zlib headers and libraries
+(symbolic links), not at the whole environment, so that the conda `mpi.h`
+does not shadow the cluster MPI. Second, conda NetCDF-C pulls in libraries
+(ICU, libxml2) built against a newer `libstdc++`; link and run with the conda
+`libstdc++.so.6`, which stays backward compatible with GCC 8 code. Keep CUDA
+`lib64/stubs` off `LD_LIBRARY_PATH` at run time: the stub NVML and CUDA
+driver libraries are meant for linking only, and on GPU-less nodes they make
+every rank of Open MPI/UCX/hwloc probe CUDA and spawn `lsof`, which raised
+the 32-rank `MPI_Init` time from 1.9 s to 7.8 s in
+[mpi_scaling.md](mpi_scaling.md).
+
 ### Installed layout
 
 | Path under the prefix | Content |
@@ -233,11 +252,49 @@ can be read from the logs.
   consistency, log-law profile, below-ground mask) run on the full grid on rank
   0, so the product does not depend on the number of ranks. The Gaussian backend
   partitions receptors (receptor mode) or grid rows (gridded puff mode) and
-  gathers on rank 0. The particle backend uses the same per-source seeded
-  streams as Python and sums rank partials in rank order. SpritzFire splits
-  realizations into ceil-sized chunks with seed + rank, exactly like the Python
-  MPI path. MPI fire ensembles are therefore statistically equivalent to serial
-  ensembles, and bit-identical between Python and C++ MPI runs.
+  gathers on rank 0. The particle backend with the default `numpy` streams
+  gives each rank whole sources, using the same per-source seeded streams as
+  Python, and sums rank partials in rank order. SpritzFire with the default
+  `numpy` streams splits realizations into ceil-sized chunks with seed + rank,
+  exactly like the Python MPI path; these fire ensembles are statistically
+  equivalent to serial ensembles, and bit-identical between Python and C++ MPI
+  runs. With the order-independent streams both stochastic models split the
+  work exactly, in Python and C++ alike:
+  - Particles (`run.particle_rng_mode = "parallel"`): every rank advects a
+    contiguous range of the particle blocks of every source. Point-receptor
+    hits are gathered to rank 0 in global particle order and summed pairwise.
+    The grid tally is cut into units (grid row, level) of equal cost from
+    the global per-row particle counts, each particle is routed (`alltoallv`)
+    to the ranks owning its row, and every unit sums its particles in global
+    order. The products are bit-identical to serial runs for any rank count.
+  - SpritzFire (`fire.rng_mode = "parallel"`): ranks hold balanced blocks of
+    global realizations (`FireFront::set_realization_offset`, so every draw
+    is keyed by the global realization). Each step whose intensity is read
+    (spotting steps, snapshots, the result) max-reduces the rate of spread
+    grid over the burning row band (`MPI_Allreduce` with `MPI_MAX`,
+    order-free hence exact); other steps need no collective. Snapshots are
+    merged from integer burning counts. The products are bit-identical to
+    serial runs; ranks without realizations still join every reduction
+    (`FireFront::ros_reduction_count`).
+
+  The dense NetCDF-CF products are compressed by all ranks rather than rank 0
+  (C++ only; the file content is the same as a serial write).
+  - Gaussian grid: the 3 × nz concentration, dry and wet flux maps of each
+    output time are dealt cyclically to the ranks and transposed with one
+    `alltoallv`. The owners mask and compress them with the variables' own
+    filter pipeline (byte shuffle + deflate), and rank 0 stores the encoded
+    chunks with HDF5 direct chunk writes.
+  - Particle grid (parallel streams): level k is owned by rank k mod size,
+    which accumulates the level's cells over the sources in source order and
+    compresses its maps.
+  - SpritzFire: rank 0 deals the snapshot maps of `fire_probability` and
+    `intensity` to the ranks for compression.
+  - SpritzMet frames: every rank compresses the map chunks of the frames it
+    computed and sends rank 0 those chunks with the frame's shapes and
+    metadata only (no raw fields). Rank 0 derives wind speed and direction
+    only when it has to encode them itself.
+
+  See [mpi_scaling.md](mpi_scaling.md) for measured multi-node scaling.
   The binary calls `MPI_Init` only when a launcher reports more than one rank
   (or `SPRTZPP_FORCE_MPI_INIT` is set), so a plain or single-task `srun`
   invocation runs serially without an MPI runtime.
@@ -266,7 +323,8 @@ can be read from the logs.
   NumPy-compatible CPU stream is kept). `--gpu-backend auto` falls
   back to the CPU when no device is present, like the Python backend resolver.
 - **Time frames.** `spritzmet-wrf` schedules hourly WRF frames: with
-  `--decomposition frames` (the `auto` default when frames ≥ ranks)
+  `--decomposition frames` (the `auto` default when frames ≥ ranks, or with
+  `--advanced-physics` and more than one frame)
   each rank owns `min(OMP_NUM_THREADS, ceil(frames / ranks))` frames per batch
   (Python applies the same cap to worker processes), downscales them in an
   OpenMP loop over frames (`proc_bind(spread)`), and sends them to rank 0 (MPI
@@ -426,6 +484,12 @@ C++ products rendered with the unchanged Python `tools/plotter.py`:
 | --- | --- |
 | ![UC01 plot](assets/sprtzpp_plot_uc01_wind10m.png) | ![UC02 plot](assets/sprtzpp_plot_uc02_concentration.png) |
 <!-- sprtzpp-results:end -->
+
+Multi-node strong scaling on 1–64 MPI processes over two PurpleJeans nodes,
+with and without V100 GPUs, is reported in [mpi_scaling.md](mpi_scaling.md):
+64 processes run the particle model 11.1×, the Gaussian model 9.1× and
+SpritzMet 9.0× faster than one, with every product identical to the serial
+one.
 
 ## Issues Found and Fixed by the Use-Case Campaign
 

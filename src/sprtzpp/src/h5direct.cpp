@@ -132,8 +132,12 @@ int max_threads() {
 struct MapWriter::Impl {
   hid_t file = H5I_INVALID_HID;
 
+  // ``pre`` (optional): chunks already encoded by encode_chunk with
+  // (pre_shuffle, pre_level); they are stored as they are when the dataset
+  // pipeline is exactly that one, otherwise nothing is written (false).
   template <typename T>
-  bool write_maps(const std::string& var, std::size_t first, std::size_t n_maps, const T* data, std::size_t extent0, hid_t mem_type) {
+  bool write_maps(const std::string& var, std::size_t first, std::size_t n_maps, const T* data, std::size_t extent0, hid_t mem_type,
+                  const std::vector<std::vector<unsigned char>>* pre = nullptr, bool pre_shuffle = false, int pre_level = -1) {
     QuietHdf5 quiet;
     Id dset(H5Dopen2(file, var.c_str(), H5P_DEFAULT), H5Dclose);
     if (!dset) return false;
@@ -195,6 +199,19 @@ struct MapWriter::Impl {
       offset[rank - 2] = offset[rank - 1] = 0;
     };
     const std::size_t map_bytes = map_elems * sizeof(T);
+    if (pre) {
+      // Pre-encoded chunks (e.g. compressed on other MPI ranks): only valid
+      // for the identical filter pipeline.
+      if (!direct || shuffle != pre_shuffle || level != pre_level || pre->size() != n_maps) return false;
+      for (std::size_t j = 0; j < n_maps; ++j) {
+        if ((*pre)[j].empty() && map_bytes > 0) return false;
+        locate(first + j);
+#if H5_VERSION_GE(1, 10, 3)
+        if (H5Dwrite_chunk(dset.id, H5P_DEFAULT, 0, offset.data(), (*pre)[j].size(), (*pre)[j].data()) < 0) return false;
+#endif
+      }
+      return true;
+    }
     if (!direct) {
       // Fallback: one hyperslab per map through the HDF5 filter pipeline.
       Id fspace(H5Dget_space(dset.id), H5Sclose);
@@ -486,6 +503,15 @@ bool MapWriter::write_maps(const std::string& var, std::size_t first_map, std::s
   return impl_ && impl_->file >= 0 && impl_->write_maps(var, first_map, n_maps, data, extent0, H5T_NATIVE_FLOAT);
 }
 
+bool MapWriter::write_encoded(const std::string& var, std::size_t first_map, const std::vector<std::vector<unsigned char>>& chunks,
+                              std::size_t extent0, bool shuffle, int level, std::size_t element_size) {
+  if (!impl_ || impl_->file < 0) return false;
+  if (element_size == sizeof(float))
+    return impl_->write_maps<float>(var, first_map, chunks.size(), nullptr, extent0, H5T_NATIVE_FLOAT, &chunks, shuffle, level);
+  return element_size == sizeof(double) &&
+         impl_->write_maps<double>(var, first_map, chunks.size(), nullptr, extent0, H5T_NATIVE_DOUBLE, &chunks, shuffle, level);
+}
+
 bool MapWriter::write_slab(const std::string& var, const std::vector<std::size_t>& start, const std::vector<std::size_t>& count,
                            const double* data) {
   if (!impl_ || impl_->file < 0 || start.size() != count.size() || start.empty()) return false;
@@ -525,6 +551,10 @@ MapWriter::~MapWriter() = default;
 bool MapWriter::write_maps(const std::string&, std::size_t, std::size_t, const double*, std::size_t) { return false; }
 bool MapWriter::write_maps(const std::string&, std::size_t, std::size_t, const float*, std::size_t) { return false; }
 bool MapWriter::write_slab(const std::string&, const std::vector<std::size_t>&, const std::vector<std::size_t>&, const double*) {
+  return false;
+}
+bool MapWriter::write_encoded(const std::string&, std::size_t, const std::vector<std::vector<unsigned char>>&, std::size_t, bool, int,
+                              std::size_t) {
   return false;
 }
 void MapWriter::flush() {}
