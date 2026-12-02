@@ -8,6 +8,8 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -16,6 +18,12 @@ namespace sprtzpp {
 
 bool netcdf_available();
 std::string netcdf_library_version();
+
+// Process-wide lock serialising NetCDF-C (and HDF5) calls: neither library
+// is thread-safe in its default build.  Every NcFile method holds it, so
+// NcFile objects may be used from several OpenMP threads; only the library
+// calls are serialised, not the work done with their results.
+std::recursive_mutex& netcdf_mutex();
 
 class NcFile {
  public:
@@ -69,8 +77,18 @@ class NcFile {
   bool has_att(const std::string& var, const std::string& name) const;  // var "" = global
   std::optional<std::string> att_string(const std::string& var, const std::string& name) const;  // Python str(getattr)
   std::vector<std::string> att_names(const std::string& var) const;
+  // Read the listed numeric variables (missing names are ignored) with HDF5
+  // direct chunk reads, decode their chunks with the OpenMP team and keep the
+  // values for get_double, which then returns them without touching the
+  // library (once per variable: the decoded buffer is moved out, and a
+  // second read uses NetCDF-C).  The values equal those of nc_get_var_double.  Variables that
+  // cannot be read this way (other filters, unallocated chunks, builds
+  // without HDF5) are left to the ordinary path.  Returns the number of
+  // variables cached.
+  std::size_t prefetch(const std::vector<std::string>& names);
 
  private:
+  std::shared_ptr<std::map<std::string, std::vector<double>>> cache_;
   [[maybe_unused]] int ncid_ = -1;
   std::string path_;
   [[maybe_unused]] bool writable_ = false;

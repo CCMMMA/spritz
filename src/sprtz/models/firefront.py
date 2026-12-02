@@ -183,6 +183,13 @@ class FireFront:
         self._step_index = 0
         self._log = logging.getLogger(__name__)
         self._spotting = None
+        # MPI realization splitting with ``fire.rng_mode = "parallel"``: the
+        # first global realization index of this front and an optional
+        # collective that max-reduces over ranks the ROS grid of each step
+        # whose intensity is read (see ``set_realization_offset``,
+        # ``ros_reduction_count`` and ``sprtz.models.firefront_mpi``).
+        self.realization_offset = 0
+        self.ros_reducer: Any = None
         self._gpu_backend = "numpy"
         self._reset_state()
         if self.cfg.gpu.backend in {"auto", "cupy", "numba_cuda"}:
@@ -204,6 +211,21 @@ class FireFront:
             if self.rng_mode == "parallel"
             else None
         )
+
+    def set_realization_offset(self, offset: int) -> None:
+        """Treat local realization ``r`` as global realization ``offset + r``.
+
+        Counter-based CA draws and the per-realization spotting streams of
+        ``fire.rng_mode = "parallel"`` are keyed by the global index, so a
+        front holding realizations ``[offset, offset + n)`` reproduces those
+        realizations of a serial run bit for bit.
+        """
+        self.realization_offset = int(offset)
+        if self._spot_rngs is not None:
+            self._spot_rngs = [
+                np.random.default_rng(np.random.SeedSequence(int(self.cfg.seed), spawn_key=(self.realization_offset + r,)))
+                for r in range(self.cfg.realizations)
+            ]
 
     @property
     def cfg_dx(self) -> float:
@@ -304,6 +326,35 @@ class FireFront:
             t += dt_step
             self._step_index += 1
         return self._result()
+
+    def step_count(self, t_start: float = 0.0) -> int:
+        """Number of CA steps of ``run`` (the same time loop, without the physics)."""
+        dt_step = min(60.0, max(1.0, self.cfg.t_max_seconds / 200.0))
+        t, n = float(t_start), 0
+        while t <= t_start + self.cfg.t_max_seconds + 1e-9:
+            t += dt_step
+            n += 1
+        return n
+
+    def ros_reduction_count(self, t_start: float = 0.0) -> int:
+        """Number of ``ros_reducer`` calls of ``run``.
+
+        The time loop of ``run`` is replayed: a step's intensity (hence its
+        ROS reduction) is read by spotting and by snapshots, and the result
+        reads it once more, which reduces only when the last step was unread.
+        """
+        dt_step = min(60.0, max(1.0, self.cfg.t_max_seconds / 200.0))
+        spotting = self._spotting is not None
+        t, next_out, n, last_read = float(t_start), float(t_start), 0, True
+        while t <= t_start + self.cfg.t_max_seconds + 1e-9:
+            read = spotting
+            if t >= next_out - 1e-9:
+                read = True
+                next_out += self.cfg.output_interval_seconds
+            n += int(read)
+            last_read = read
+            t += dt_step
+        return n + (0 if last_read else 1)
 
     def _as_time_array(self, value: np.ndarray) -> np.ndarray:
         arr = np.asarray(value, dtype=np.float32)
@@ -478,6 +529,13 @@ class FireFront:
         """Byram fireline intensity (kW m-1) of the last CA step."""
         if self._intensity_cache is None:
             ros_grid, moisture = self._intensity_inputs  # type: ignore[misc]
+            if self.ros_reducer is not None:
+                # MPI realization split: the step ROS is the maximum over every
+                # realization of every rank (max is order-free, hence exact).
+                # Only the intensity reads it, so the collective runs once per
+                # read step; every rank reads at the same steps, and
+                # ``ros_reduction_count`` replays them for idle ranks.
+                ros_grid = self.ros_reducer(ros_grid)
             self._intensity_cache = byram_intensity(self.fuel, ros_grid, moisture)
         return self._intensity_cache
 
@@ -529,7 +587,7 @@ class FireFront:
             fm = np.exp(C_MOISTURE * fmc * 100.0)
             base = P_NOM[fi, fj]
             p = np.where(base <= 0.0, 0.0, np.minimum(1.0, base * fw * fs * fm))
-            u = counter_uniform(int(self.cfg.seed), step, real, sr * self.nx + sc, np.full(real.shape, k))
+            u = counter_uniform(int(self.cfg.seed), step, real + self.realization_offset, sr * self.nx + sc, np.full(real.shape, k))
             ok = ~(u >= p)
             if not ok.any():
                 continue

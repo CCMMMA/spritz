@@ -20,7 +20,9 @@
 #include "sprtzpp/h5direct.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -1433,11 +1435,28 @@ Json to_payload(const LocalMeteorology& met) {
 
 namespace {
 // Variables of the SpritzMet NetCDF-CF product (Python _local_meteorology_variables).
+// Items either own derived values or refer to the LocalMeteorology arrays,
+// which outlive the write; large fields are therefore never copied.
 struct MetItem {
   std::string name;
-  std::vector<double> values;
+  mutable std::vector<double> owned;
   std::vector<std::string> dims;
   std::string units, long_name;
+  const std::vector<double>* ref = nullptr;
+  // Derived fields (wind speed and direction, clipped humidity) are computed
+  // on first use only: when their map chunks arrive already encoded from the
+  // MPI ranks, rank 0 never needs their values.  Not thread-safe: call
+  // values() once before sharing an item with an OpenMP team.
+  std::function<std::vector<double>()> derive;
+  mutable bool derived = false;
+  const std::vector<double>& values() const {
+    if (ref) return *ref;
+    if (derive && !derived) {
+      owned = derive();
+      derived = true;
+    }
+    return owned;
+  }
 };
 
 std::vector<MetItem> meteorology_items(const LocalMeteorology& met) {
@@ -1447,27 +1466,31 @@ std::vector<MetItem> meteorology_items(const LocalMeteorology& met) {
   std::vector<MetItem> items = {
       {"x", xs, {"x"}, "m", "local projection x coordinate"},
       {"y", ys, {"y"}, "m", "local projection y coordinate"},
-      {"latitude", met.latitude, {"y", "x"}, "degrees_north", "latitude"},
-      {"longitude", met.longitude, {"y", "x"}, "degrees_east", "longitude"},
-      {"eastward_wind", met.u.data, {"time", "z", "y", "x"}, "m s-1", "eastward wind"},
-      {"northward_wind", met.v.data, {"time", "z", "y", "x"}, "m s-1", "northward wind"},
-      {"precipitation_rate", met.precipitation_rate.data, {"time", "y", "x"}, "mm h-1", "precipitation rate"},
-      {"wind_speed", wind_speed(met.u, met.v), {"time", "z", "y", "x"}, "m s-1", "wind speed"},
-      {"wind_from_direction", wind_dir(met.u, met.v), {"time", "z", "y", "x"}, "degree", "wind direction from which blowing"},
+      {"latitude", {}, {"y", "x"}, "degrees_north", "latitude", &met.latitude},
+      {"longitude", {}, {"y", "x"}, "degrees_east", "longitude", &met.longitude},
+      {"eastward_wind", {}, {"time", "z", "y", "x"}, "m s-1", "eastward wind", &met.u.data},
+      {"northward_wind", {}, {"time", "z", "y", "x"}, "m s-1", "northward wind", &met.v.data},
+      {"precipitation_rate", {}, {"time", "y", "x"}, "mm h-1", "precipitation rate", &met.precipitation_rate.data},
+      {"wind_speed", {}, {"time", "z", "y", "x"}, "m s-1", "wind speed", nullptr, [&met] { return wind_speed(met.u, met.v); }},
+      {"wind_from_direction", {}, {"time", "z", "y", "x"}, "degree", "wind direction from which blowing", nullptr,
+       [&met] { return wind_dir(met.u, met.v); }},
   };
   if (met.u10m && met.v10m) {
-    items.push_back({"U10M", met.u10m->data, {"time", "y", "x"}, "m s-1", "diagnostic 10 m eastward wind"});
-    items.push_back({"V10M", met.v10m->data, {"time", "y", "x"}, "m s-1", "diagnostic 10 m northward wind"});
-    items.push_back({"wind_speed_10m", wind_speed(*met.u10m, *met.v10m), {"time", "y", "x"}, "m s-1", "diagnostic 10 m wind speed"});
-    items.push_back({"wind_from_direction_10m", wind_dir(*met.u10m, *met.v10m), {"time", "y", "x"}, "degree",
-                     "diagnostic 10 m wind direction from which blowing"});
+    items.push_back({"U10M", {}, {"time", "y", "x"}, "m s-1", "diagnostic 10 m eastward wind", &met.u10m->data});
+    items.push_back({"V10M", {}, {"time", "y", "x"}, "m s-1", "diagnostic 10 m northward wind", &met.v10m->data});
+    items.push_back({"wind_speed_10m", {}, {"time", "y", "x"}, "m s-1", "diagnostic 10 m wind speed", nullptr,
+                     [&met] { return wind_speed(*met.u10m, *met.v10m); }});
+    items.push_back({"wind_from_direction_10m", {}, {"time", "y", "x"}, "degree", "diagnostic 10 m wind direction from which blowing",
+                     nullptr, [&met] { return wind_dir(*met.u10m, *met.v10m); }});
   }
   if (met.temperature_2m_c)
-    items.push_back({"temperature_2m_c", met.temperature_2m_c->data, {"time", "y", "x"}, "degree_Celsius", "2 m air temperature"});
+    items.push_back({"temperature_2m_c", {}, {"time", "y", "x"}, "degree_Celsius", "2 m air temperature", &met.temperature_2m_c->data});
   if (met.relative_humidity_2m) {
-    std::vector<double> rh = met.relative_humidity_2m->data;
-    for (auto& x : rh) x = clip(x, 0.0, 1.0);
-    items.push_back({"relative_humidity_2m", rh, {"time", "y", "x"}, "1", "2 m relative humidity rate"});
+    items.push_back({"relative_humidity_2m", {}, {"time", "y", "x"}, "1", "2 m relative humidity rate", nullptr, [&met] {
+                       std::vector<double> rh = met.relative_humidity_2m->data;
+                       for (auto& x : rh) x = clip(x, 0.0, 1.0);
+                       return rh;
+                     }});
   }
   return items;
 }
@@ -1476,20 +1499,138 @@ std::vector<MetItem> meteorology_items(const LocalMeteorology& met) {
 // ``time`` is unlimited (nc_put_var would write zero records).
 void put_item(NcFile& f, int var, const MetItem& it, std::size_t start, std::size_t nt, std::size_t nz, std::size_t ny, std::size_t nx) {
   if (it.dims.front() != "time") {
-    f.put_double(var, it.values);
+    f.put_double(var, it.values());
     return;
   }
   std::vector<std::size_t> st(it.dims.size(), 0), count;
   st[0] = start;
   for (const auto& d : it.dims) count.push_back(d == "time" ? nt : d == "z" ? nz : d == "y" ? ny : nx);
-  f.put_double_slab(var, st, count, it.values.data());
+  f.put_double_slab(var, st, count, it.values().data());
 }
 }  // namespace
 
 // Largest (y, x) map stored as one HDF5 chunk (Python MAX_MAP_CHUNK_BYTES).
 constexpr std::size_t kMaxMapChunkBytes = 256ULL * 1024ULL * 1024ULL;
 
-std::string write_local_meteorology(const std::string& path, const LocalMeteorology& met, bool prefer_netcdf, int deflate_level) {
+// True when ``it`` is stored with one chunk per (y, x) map (Python map_chunks).
+bool map_chunked_item(const MetItem& it, std::size_t ny, std::size_t nx) {
+  const std::size_t nd = it.dims.size();
+  return nd >= 3 && it.dims[nd - 2] == "y" && it.dims[nd - 1] == "x" && ny * nx * 8 <= kMaxMapChunkBytes;
+}
+
+bool product_maps_chunked(std::size_t ny, std::size_t nx) { return ny * nx * 8 <= kMaxMapChunkBytes; }
+
+// Raw values of a time-dependent item, which shape-only MPI frames lack.
+const std::vector<double>& raw_values(const MetItem& it, std::size_t expected) {
+  const std::vector<double>& v = it.values();
+  if (v.size() != expected)
+    throw DataFormatError("SpritzMet: raw values of " + it.name +
+                          " are not on rank 0 (its MPI-encoded chunks could not be stored); rerun with --decomposition rows");
+  return v;
+}
+
+// Filter pipeline of the product variables (NcFile::def_var: shuffle + deflate).
+bool product_shuffle(int deflate_level) { return deflate_level > 0; }
+int product_level(int deflate_level) { return deflate_level > 0 ? deflate_level : -1; }
+
+// Store the time-dependent mapped items with parallel (or pre-encoded) chunk
+// writes on a closed file; returns how many items were written.
+std::size_t write_mapped_items(const std::string& path, const std::vector<const MetItem*>& deferred, std::size_t start, std::size_t nt,
+                               std::size_t nz, std::size_t map_values, int deflate_level, const EncodedMaps* encoded) {
+  std::size_t done = 0;
+  auto w = h5direct::MapWriter::open(path);
+  if (!w) return 0;
+  for (; done < deferred.size(); ++done) {
+    const MetItem& it = *deferred[done];
+    const std::size_t per_frame = it.dims.size() == 4 ? nz : 1, maps = nt * per_frame;
+    bool ok = false;
+    if (encoded) {
+      auto e = encoded->find(it.name);
+      if (e != encoded->end() && e->second.size() == maps)
+        ok = w->write_encoded(it.name, start * per_frame, e->second, start + nt, product_shuffle(deflate_level), product_level(deflate_level));
+    }
+    if (!ok) ok = w->write_maps(it.name, start * per_frame, maps, raw_values(it, maps * map_values).data(), start + nt);
+    if (!ok) break;
+  }
+  if (!w->close()) return 0;
+  return done;
+}
+
+EncodedMaps encode_product_maps(const LocalMeteorology& met, int deflate_level) {
+  EncodedMaps out;
+  if (!h5direct::available() || met.u.shape.empty()) return out;
+  const std::size_t nt = met.u.shape[0], nz = met.u.shape[1], ny = met.ny, nx = met.nx;
+  // Step 1: the (item, map) work list of the time-dependent mapped items.
+  std::vector<MetItem> items = meteorology_items(met);
+  std::vector<std::pair<const MetItem*, std::size_t>> work;
+  for (const auto& it : items) {
+    if (it.dims.front() != "time" || !map_chunked_item(it, ny, nx)) continue;
+    const std::size_t maps = nt * (it.dims.size() == 4 ? nz : 1);
+    it.values();  // derive lazily computed fields before the parallel loop
+    out[it.name].resize(maps);
+    for (std::size_t m = 0; m < maps; ++m) work.emplace_back(&it, m);
+  }
+  // Step 2: encode every map exactly as the HDF5 shuffle + deflate filters.
+  const std::size_t map_bytes = ny * nx * sizeof(double);
+  const bool shuffle = product_shuffle(deflate_level);
+  const int level = product_level(deflate_level);
+  std::vector<std::vector<unsigned char>> encoded(work.size());
+  const long long n_work = static_cast<long long>(work.size());
+#pragma omp parallel for schedule(dynamic, 1)
+  for (long long j = 0; j < n_work; ++j) {
+    const auto& [it, m] = work[static_cast<std::size_t>(j)];
+    const auto* raw = reinterpret_cast<const unsigned char*>(it->values().data() + m * ny * nx);
+    encoded[static_cast<std::size_t>(j)] = h5direct::encode_chunk(raw, map_bytes, sizeof(double), shuffle, level);
+  }
+  for (std::size_t j = 0; j < work.size(); ++j) out[work[j].first->name][work[j].second] = std::move(encoded[j]);
+  return out;
+}
+
+std::string pack_encoded_maps(const EncodedMaps& maps) {
+  std::string s;
+  auto put = [&s](std::uint64_t v) { s.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
+  put(maps.size());
+  for (const auto& [name, chunks] : maps) {
+    put(name.size());
+    s += name;
+    put(chunks.size());
+    for (const auto& c : chunks) {
+      put(c.size());
+      s.append(reinterpret_cast<const char*>(c.data()), c.size());
+    }
+  }
+  return s;
+}
+
+EncodedMaps unpack_encoded_maps(const std::string& s) {
+  EncodedMaps out;
+  std::size_t at = 0;
+  auto get = [&]() {
+    std::uint64_t v = 0;
+    if (at + sizeof(v) > s.size()) throw DataFormatError("truncated encoded map payload");
+    std::memcpy(&v, s.data() + at, sizeof(v));
+    at += sizeof(v);
+    return static_cast<std::size_t>(v);
+  };
+  const std::size_t n = get();
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::size_t len = get();
+    std::string name = s.substr(at, len);
+    at += len;
+    auto& chunks = out[name];
+    chunks.resize(get());
+    for (auto& c : chunks) {
+      const std::size_t bytes = get();
+      if (at + bytes > s.size()) throw DataFormatError("truncated encoded map payload");
+      c.assign(s.begin() + static_cast<long>(at), s.begin() + static_cast<long>(at + bytes));
+      at += bytes;
+    }
+  }
+  return out;
+}
+
+std::string write_local_meteorology(const std::string& path, const LocalMeteorology& met, bool prefer_netcdf, int deflate_level,
+                                    const EncodedMaps* encoded) {
   if (deflate_level < 0 || deflate_level > 9)
     throw ConfigurationError("netcdf deflate level must be an integer in 0..9 (0 disables compression)");
   fs::path out(path);
@@ -1501,7 +1642,9 @@ std::string write_local_meteorology(const std::string& path, const LocalMeteorol
   }
   const std::size_t nt = met.u.shape[0], nz = met.u.shape[1], ny = met.ny, nx = met.nx;
   SPRTZ_LOG_INFO("SpritzMet: writing NetCDF-CF local meteorology path=%s wind_shape=(%zu, %zu, %zu, %zu)", path.c_str(), nt, nz, ny, nx);
-  if (met.precipitation_rate.data.size() != nt * ny * nx)
+  // Shape-only fields (maps already encoded on the MPI ranks) carry no data.
+  const bool shape_only = encoded && met.u.data.empty();
+  if (!shape_only && met.precipitation_rate.data.size() != nt * ny * nx)
     throw DataFormatError("precipitation_rate shape must match wind time/y/x");
   // Write to a temporary file and rename so readers never see a partial frame set.
   std::string tmp = path + ".tmp";
@@ -1565,7 +1708,7 @@ std::string write_local_meteorology(const std::string& path, const LocalMeteorol
       // One chunk per (y, x) map, as Python map_chunks.
       const std::size_t nd = it.dims.size();
       bool map_chunked = false;
-      if (nd >= 3 && it.dims[nd - 2] == "y" && it.dims[nd - 1] == "x" && ny * nx * 8 <= kMaxMapChunkBytes) {
+      if (map_chunked_item(it, ny, nx)) {
         std::vector<std::size_t> chunks(nd, 1);
         chunks[nd - 2] = std::max<std::size_t>(ny, 1);
         chunks[nd - 1] = std::max<std::size_t>(nx, 1);
@@ -1588,22 +1731,17 @@ std::string write_local_meteorology(const std::string& path, const LocalMeteorol
   }
   if (!deferred.empty()) {
     profile::ScopedPhase direct_phase("spritzmet.write_chunks");
-    std::size_t done = 0;
-    if (auto w = h5direct::MapWriter::open(tmp)) {
-      for (; done < deferred.size(); ++done) {
-        const MetItem& it = *deferred[done];
-        const std::size_t maps = it.dims.size() == 4 ? nt * nz : nt;
-        if (!w->write_maps(it.name, 0, maps, it.values.data(), nt)) break;
-      }
-      if (!w->close()) done = 0;
-    }
+    const std::size_t done = write_mapped_items(tmp, deferred, 0, nt, nz, ny * nx, deflate_level, encoded);
     if (done < deferred.size()) {
       // HDF5 refused a dataset: NetCDF-C writes the remaining items.
       SPRTZ_LOG_WARN("SpritzMet: parallel chunk compression unavailable for %s; writing with NetCDF-C",
                      deferred[done]->name.c_str());
       NcFile f = NcFile::open_write(tmp);
-      for (std::size_t k = done; k < deferred.size(); ++k)
+      for (std::size_t k = done; k < deferred.size(); ++k) {
+        const std::size_t maps = nt * (deferred[k]->dims.size() == 4 ? nz : 1);
+        raw_values(*deferred[k], maps * ny * nx);
         put_item(f, f.var_id(deferred[k]->name), *deferred[k], 0, nt, nz, ny, nx);
+      }
       f.close();
     }
   }
@@ -1611,7 +1749,8 @@ std::string write_local_meteorology(const std::string& path, const LocalMeteorol
   return "NetCDF-CF";
 }
 
-bool append_local_meteorology(const std::string& path, const LocalMeteorology& met, std::size_t start, const std::string& source) {
+bool append_local_meteorology(const std::string& path, const LocalMeteorology& met, std::size_t start, const std::string& source,
+                              int deflate_level, const EncodedMaps* encoded) {
   if (!netcdf_available() || !fs::exists(path)) return false;
   const std::size_t nt = met.u.shape[0], nz = met.u.shape[1], ny = met.ny, nx = met.nx;
   std::vector<MetItem> items = meteorology_items(met);
@@ -1659,10 +1798,31 @@ bool append_local_meteorology(const std::string& path, const LocalMeteorology& m
     for (std::size_t i = 0; i < nt; ++i) values.push_back(static_cast<double>(start + i));
     f.put_double_slab(t, {start}, {nt}, values.data());
   }
-  // Step 3: data slabs and the cumulative source attribute.
-  for (const auto& it : items) put_item(f, f.var_id(it.name), it, start, nt, nz, ny, nx);
+  // Step 3: data slabs and the cumulative source attribute.  Mapped items
+  // are stored after NetCDF-C closes the file, with their chunks encoded in
+  // parallel (or on the MPI ranks that computed the frames).
+  std::vector<const MetItem*> deferred;
+  const bool direct = h5direct::available();
+  for (const auto& it : items) {
+    if (direct && map_chunked_item(it, ny, nx)) deferred.push_back(&it);
+    else put_item(f, f.var_id(it.name), it, start, nt, nz, ny, nx);
+  }
   f.att_text(-1, "source", source);
   f.close();
+  if (!deferred.empty()) {
+    profile::ScopedPhase direct_phase("spritzmet.append_chunks");
+    const std::size_t done = write_mapped_items(path, deferred, start, nt, nz, ny * nx, deflate_level, encoded);
+    if (done < deferred.size()) {
+      SPRTZ_LOG_WARN("SpritzMet: parallel chunk compression unavailable for %s; appending with NetCDF-C", deferred[done]->name.c_str());
+      NcFile g = NcFile::open_write(path);
+      for (std::size_t k = done; k < deferred.size(); ++k) {
+        const std::size_t maps = nt * (deferred[k]->dims.size() == 4 ? nz : 1);
+        raw_values(*deferred[k], maps * ny * nx);
+        put_item(g, g.var_id(deferred[k]->name), *deferred[k], start, nt, nz, ny, nx);
+      }
+      g.close();
+    }
+  }
   SPRTZ_LOG_INFO("SpritzMet: appended %zu time frame(s) to %s (now %zu)", nt, path.c_str(), start + nt);
   return true;
 }

@@ -94,6 +94,7 @@ mpiexec -n $SLURM_NTASKS sprtz-backward --config examples/backward_plume.json --
 - Use `--parallel mpi` when SLURM allocated multiple ranks.
 - Use `--thread-backend auto --threads-per-rank $SLURM_CPUS_PER_TASK` for hybrid CPU jobs.
 - With conda-forge Open MPI on a single node, export `OMPI_MCA_pml=ob1 OMPI_MCA_btl=self,vader OMPI_MCA_mtl=^ofi` to avoid slow UCX device probing in `MPI_Init` (see `docs/performance.md`).
+- Keep a CUDA toolkit's `lib64/stubs` directory off `LD_LIBRARY_PATH` when running jobs. The stub `libnvidia-ml.so`/`libcuda.so` are for linking only; on GPU-less nodes Open MPI, UCX and hwloc load them in every rank, print NVML warnings, run `lsof` and probe CUDA, which raised the 32-rank `MPI_Init` time from 1.9 s to 7.8 s (see `docs/mpi_scaling.md`).
 - Use `--gpu-backend cupy` only when CUDA/CuPy is guaranteed; otherwise use `auto`.
 - Keep output directories per job to avoid concurrent writes.
 - Run `sprtz doctor --require-mpi` on the target node before production jobs.
@@ -113,6 +114,21 @@ srun build/sprtzpp/sprtzpp run examples/minimal.json --output-dir out_cpp --para
 
 `tools/sprtzpp_usecase_parity.sh` runs all use cases with both implementations
 inside an allocation and records timings and parity (`docs/sprtzpp.md`).
+
+`tools/sprtzpp_mpi_scaling.py` measures MPI strong scaling (one OpenMP thread
+per rank by default) of SpritzMet, Spritz particles, Spritz Gaussian and
+SpritzFire inside an allocation, checks every N-rank product against the
+1-rank one and, with `--gpu --cpu-reference`, every GPU product against the
+CPU one. A two-node example (32 cores and 4 GPUs per node):
+
+```bash
+sbatch -p <gpu-partition> -N 2 --ntasks-per-node=32 --exclusive --gres=gpu:4 --wrap \
+  "python tools/sprtzpp_mpi_scaling.py --sprtzpp build/sprtzpp/sprtzpp --ranks 1,2,4,8,16,32,64 --repeat 3"
+```
+
+GCC 8 toolchains with an HPC Open MPI module and conda NetCDF-C/HDF5 are
+covered in `docs/sprtzpp.md` (Build and Install); measured results are in
+`docs/mpi_scaling.md`.
 
 ## References
 

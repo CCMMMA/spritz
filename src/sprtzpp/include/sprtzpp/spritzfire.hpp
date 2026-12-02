@@ -19,9 +19,11 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <tuple>
+#include <functional>
 #include <vector>
 
 #include "sprtzpp/config.hpp"
@@ -84,6 +86,18 @@ class FireFront {
   const std::vector<std::uint8_t>& burning() const { return burning_; }
   const std::vector<float>& arrived() const { return arrived_; }
   long realizations() const { return R_; }
+  // MPI realization split with rng_mode "parallel": local realization r is
+  // global realization offset + r (counter-based draws, spotting streams).
+  void set_realization_offset(long offset);
+  // Collective applied to the ROS grid of a step (max over the realizations
+  // of all ranks) when its intensity is first read; empty means serial.
+  void set_ros_reducer(std::function<void(std::vector<float>&)> reducer) { ros_reducer_ = std::move(reducer); }
+  // Number of CA steps of run() (the same time loop without the physics).
+  std::size_t step_count(double t_start) const;
+  // Number of ROS reductions run() performs: one per step whose intensity is
+  // read (spotting steps and snapshots) plus the final result when the last
+  // step was not read.  Idle MPI ranks join exactly this many reductions.
+  std::size_t ros_reduction_count(double t_start) const;
 
  private:
   void ca_step_numpy(const float* ws, const float* wd, const float* mst, double t, double dt);
@@ -118,6 +132,8 @@ class FireFront {
   std::vector<Snapshot> snapshots_;
   Generator rng_;
   std::vector<Generator> spot_rngs_;
+  long real_offset_ = 0;
+  std::function<void(std::vector<float>&)> ros_reducer_;
 };
 
 // Buoyancy: returns the corrected wind speed (one-way, inputs untouched).
@@ -126,8 +142,13 @@ std::vector<float> buoyancy_corrected_wind(const std::vector<float>& ws, const s
                                            std::size_t nx, const BuoyancyConfig& cfg);
 
 // I/O (``firefront_io``).
+// Snapshot map chunks already compressed elsewhere (MPI ranks), keyed by
+// variable ("fire_probability", "intensity"), one entry per snapshot.
+using FireEncodedMaps = std::map<std::string, std::vector<std::vector<unsigned char>>>;
+// zlib level of the fire_probability / intensity snapshot maps (with shuffle).
+constexpr int FIRE_MAP_DEFLATE_LEVEL = 4;
 void write_netcdf(const std::string& path, const FireResult& r, const FireGridInfo& grid, const FireConfig& cfg,
-                  const std::optional<std::string>& t_start);
+                  const std::optional<std::string>& t_start, const FireEncodedMaps* encoded = nullptr);
 void write_json_result(const std::string& path, const FireResult& r);
 void write_csv(const std::string& path, const FireResult& r);
 Json geojson_perimeters(const std::vector<Snapshot>& snaps, std::size_t ny, std::size_t nx, double threshold);

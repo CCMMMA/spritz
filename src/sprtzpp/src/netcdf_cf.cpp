@@ -577,7 +577,8 @@ std::vector<int> def_field_vars(NcFile& f, bool surface, bool has_ll) {
 std::string str_or_repr(const std::string& repr, double v) { return repr.empty() ? py_float_repr(v) : repr; }
 }  // namespace
 
-void write_cf_concentration(const std::string& path, const std::vector<ConcRow>& rows) {
+void write_cf_concentration(const std::string& path, const std::vector<ConcRow>& rows,
+                            const std::map<std::string, std::string>& global_attributes) {
   fs::path p(path);
   if (p.has_parent_path()) fs::create_directories(p.parent_path());
   auto field = concentration_field(rows);
@@ -621,6 +622,7 @@ void write_cf_concentration(const std::string& path, const std::vector<ConcRow>&
   f.att_text(-1, "title", has_field && has_receptors ? "Spritz receptor and gridded concentration"
                           : has_field                ? "Spritz gridded concentration"
                                                      : "Spritz receptor concentration");
+  for (const auto& [key, value] : global_attributes) f.att_text(-1, key, value);
   if (!datetime_by_time.empty()) {
     std::vector<std::string> dts;
     for (double t : times) dts.push_back(datetime_by_time.count(t) ? datetime_by_time[t] : "");
@@ -877,7 +879,8 @@ DenseConcentrationWriter::DenseConcentrationWriter(
     const std::string& path, const std::vector<double>& times, const std::vector<double>& x, const std::vector<double>& y,
     const std::vector<double>& z, const std::vector<PointTemplate>& points, const std::string& z_reference,
     const std::vector<double>* latitude, const std::vector<double>* longitude, const std::vector<double>* surface_altitude,
-    const std::vector<double>* land_cover, const std::map<double, std::string>& datetimes)
+    const std::vector<double>* land_cover, const std::map<double, std::string>& datetimes,
+    const std::map<std::string, std::string>& global_attributes)
     : path_(path), times_(times), nx_(x.size()), ny_(y.size()), nz_(z.size()), npoints_(points.size()) {
   if (!netcdf_available()) throw DataFormatError("direct dense NetCDF concentration writing requires NetCDF");
   file_ = NcFile::create(path);
@@ -889,6 +892,9 @@ DenseConcentrationWriter::DenseConcentrationWriter(
   f.def_dim("field_x", nx_);
   f.att_text(-1, "Conventions", "CF-1.8");
   f.att_text(-1, "title", npoints_ ? "Spritz receptor and gridded concentration" : "Spritz gridded concentration");
+  // Opt-in settings that change results (e.g. particle_rng_mode) are recorded
+  // as global text attributes, in key order as in the Python writer.
+  for (const auto& [key, value] : global_attributes) f.att_text(-1, key, value);
   if (!datetimes.empty()) {
     std::vector<std::string> dts;
     for (double t : times) dts.push_back(datetimes.count(t) ? datetimes.at(t) : "");
@@ -982,6 +988,51 @@ void DenseConcentrationWriter::close() {
   file_.close();
 }
 
+std::size_t DenseConcentrationWriter::time_index(double time_value) const {
+  auto it = std::find(times_.begin(), times_.end(), time_value);
+  if (it == times_.end()) throw DataFormatError("time not declared in dense writer");
+  return static_cast<std::size_t>(it - times_.begin());
+}
+
+bool DenseConcentrationWriter::write_receptor_slabs(std::size_t ti, const std::vector<ConcRow>& receptor_rows) {
+  if (receptor_rows.empty()) return true;
+  std::vector<double> c, d, w;
+  for (const auto& r : receptor_rows) {
+    c.push_back(r.concentration);
+    d.push_back(r.dry_flux);
+    w.push_back(r.wet_flux);
+  }
+  std::vector<std::size_t> s2 = {ti, 0}, c2 = {1, c.size()};
+  return direct_->write_slab("concentration", s2, c2, c.data()) && direct_->write_slab("dry_flux", s2, c2, d.data()) &&
+         direct_->write_slab("wet_flux", s2, c2, w.data());
+}
+
+std::vector<unsigned char> DenseConcentrationWriter::encode_field_map(const double* map, std::size_t n_values) {
+  // Same pipeline as def_field_vars: byte shuffle, then zlib at
+  // DENSE_FIELD_DEFLATE_LEVEL (the HDF5 filter order of NetCDF-4).
+  return h5direct::encode_chunk(reinterpret_cast<const unsigned char*>(map), n_values * sizeof(double), sizeof(double), true,
+                                DENSE_FIELD_DEFLATE_LEVEL);
+}
+
+bool DenseConcentrationWriter::write_time_encoded(double time_value, const std::vector<std::vector<unsigned char>> (&chunks)[3],
+                                                  const std::vector<ConcRow>& receptor_rows) {
+  if (!direct_) return false;
+  const std::size_t ti = time_index(time_value);
+  static const char* names[3] = {"concentration_field", "dry_flux_field", "wet_flux_field"};
+  for (int v = 0; v < 3; ++v) {
+    if (chunks[v].size() != nz_) return false;
+    // Maps of time step ti are the flat map range [ti * nz, (ti + 1) * nz).
+    if (!direct_->write_encoded(names[v], ti * nz_, chunks[v], times_.size(), true, DENSE_FIELD_DEFLATE_LEVEL)) {
+      if (v == 0) return false;  // nothing written yet: the caller falls back to raw values
+      throw DataFormatError("HDF5 direct chunk write failed for " + path_);
+    }
+  }
+  if (!write_receptor_slabs(ti, receptor_rows)) throw DataFormatError("HDF5 receptor write failed for " + path_);
+  // Each completed frame becomes visible and durable before progress logs.
+  direct_->flush();
+  return true;
+}
+
 bool DenseConcentrationWriter::write_time_direct(std::size_t ti, const std::vector<double>& conc, const std::vector<double>& dry,
                                                  const std::vector<double>& wet, const std::vector<double>& c,
                                                  const std::vector<double>& d, const std::vector<double>& w) {
@@ -1004,9 +1055,7 @@ bool DenseConcentrationWriter::write_time_direct(std::size_t ti, const std::vect
 
 void DenseConcentrationWriter::write_time(double time_value, const std::vector<double>& conc, const std::vector<double>& dry,
                                           const std::vector<double>& wet, const std::vector<ConcRow>& receptor_rows) {
-  auto it = std::find(times_.begin(), times_.end(), time_value);
-  if (it == times_.end()) throw DataFormatError("time not declared in dense writer");
-  std::size_t ti = static_cast<std::size_t>(it - times_.begin());
+  const std::size_t ti = time_index(time_value);
   std::vector<double> c, d, w;
   for (const auto& r : receptor_rows) {
     c.push_back(r.concentration);

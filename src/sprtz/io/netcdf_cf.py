@@ -489,6 +489,7 @@ class DenseConcentrationWriter:
         land_cover: Any | None = None,
         datetimes: dict[float, str] | None = None,
         asynchronous: bool = True,
+        global_attributes: dict[str, str] | None = None,
     ) -> None:
         if not available():
             raise DataFormatError("direct dense NetCDF concentration writing requires netCDF4")
@@ -522,6 +523,10 @@ class DenseConcentrationWriter:
             if self.point_receptors
             else "Spritz gridded concentration"
         )
+        # Opt-in settings that change results (e.g. particle_rng_mode) are
+        # recorded as global text attributes, in key order as in sprtzpp.
+        for key in sorted(global_attributes or {}):
+            ds.setncattr(key, str(global_attributes[key]))
 
         if datetimes:
             time = write_cf_time_coordinate(ds, [datetimes.get(value, "") for value in self.times])
@@ -713,7 +718,9 @@ class DenseConcentrationWriter:
         self.close()
 
 
-def write_cf_concentration(path: str | Path, rows: list[dict[str, Any]]) -> None:
+def write_cf_concentration(
+    path: str | Path, rows: list[dict[str, Any]], global_attributes: dict[str, str] | None = None
+) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     field = _concentration_field(rows)
@@ -760,6 +767,9 @@ def write_cf_concentration(path: str | Path, rows: list[dict[str, Any]]) -> None
             if has_field
             else "Spritz receptor concentration"
         )
+        # Opt-in settings that change results, in key order as in sprtzpp.
+        for key in sorted(global_attributes or {}):
+            ds.setncattr(key, str(global_attributes[key]))
         if datetime_by_time:
             time = write_cf_time_coordinate(ds, [datetime_by_time.get(value, "") for value in times])
             time.long_name = "model output time"

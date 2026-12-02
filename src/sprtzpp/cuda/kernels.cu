@@ -149,7 +149,7 @@ __global__ void fire_kernel(FireStepArgs a, float* ros_real) {
     if (base <= 0.0) continue;
     double p = fmin(1.0, fire_factor(base, bearing, a.wind_dir[tgt], a.wind_speed[tgt], sl, a.moisture[tgt], a.ros_model_wang));
     unsigned long long h = mix64(a.seed + 0x9E3779B97F4A7C15ULL * (a.step + 1));
-    h = mix64(h ^ (static_cast<unsigned long long>(real) * 0xD1B54A32D192ED03ULL));
+    h = mix64(h ^ (static_cast<unsigned long long>(real + static_cast<long>(a.real_offset)) * 0xD1B54A32D192ED03ULL));
     h = mix64(h ^ (static_cast<unsigned long long>(src) * 8 + k));
     double u = static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
     if (u >= p) continue;

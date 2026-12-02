@@ -357,8 +357,24 @@ bool has_level_dim(const NcFile& f, const char* name) {
 }
 }  // namespace
 
+// Every gridded variable load_near_surface_wind may read.  They are decoded
+// up front by NcFile::prefetch (parallel chunk inflation); names absent from
+// the file are ignored and the values are those of the serial read.
+const std::vector<std::string>& wrf_prefetch_names() {
+  static const std::vector<std::string> names = {
+      "XLAT", "XLAT_M", "lat", "latitude", "XLONG", "XLONG_M", "lon", "longitude", "U10", "V10", "WSPD10", "WDIR10",
+      "eastward_wind", "u", "U", "northward_wind", "v", "V", "RAINRATE", "PRECIP_RATE", "precipitation_rate", "precip_rate",
+      "RAINC", "RAINNC", "RAINSH", "T2", "TEMP2", "temperature_2m", "air_temperature_2m", "air_temperature", "RH2",
+      "relative_humidity_2m", "relative_humidity", "Q2", "specific_humidity_2m", "specific_humidity", "PSFC",
+      "surface_pressure", "pressure", "PH", "PHB"};
+  return names;
+}
+
 WRFField load_near_surface_wind(const std::string& path, std::optional<long> time_index, std::optional<long> level_index) {
   NcFile f = NcFile::open(path);
+  // Step 0: decode the gridded inputs with the OpenMP team (HDF5 direct
+  // chunk reads); the selection logic below then reads them from memory.
+  f.prefetch(wrf_prefetch_names());
   WRFField w;
   w.source_path = path;
   auto first = [&](std::initializer_list<const char*> names) -> std::string {

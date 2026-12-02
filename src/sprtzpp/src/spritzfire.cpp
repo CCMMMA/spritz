@@ -11,6 +11,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -111,9 +113,12 @@ FireFront::FireFront(std::vector<float> dem, std::vector<std::int8_t> fuel, std:
   bb_c1_ = -1;
   if (dem_.size() != ny * nx || fuel_.size() != ny * nx) throw DataFormatError("dem and fuel must have same shape");
   // Slopes toward each neighbour (degrees, float32), with edge padding.
+  // Every (cell, neighbour) entry is independent: rows run in parallel.
   slope_.assign(ny * nx * 8, 0.0f);
-  for (std::size_t r = 0; r < ny; ++r)
-    for (std::size_t c = 0; c < nx; ++c)
+  const long long n_rows = static_cast<long long>(ny);
+#pragma omp parallel for schedule(static)
+  for (long long row = 0; row < n_rows; ++row)
+    for (std::size_t c = 0, r = static_cast<std::size_t>(row); c < nx; ++c)
       for (int k = 0; k < 8; ++k) {
         long rr = std::min<long>(std::max<long>(static_cast<long>(r) + NEIGHBOR_DR[k], 0), static_cast<long>(ny) - 1);
         long cc = std::min<long>(std::max<long>(static_cast<long>(c) + NEIGHBOR_DC[k], 0), static_cast<long>(nx) - 1);
@@ -123,7 +128,10 @@ FireFront::FireFront(std::vector<float> dem, std::vector<std::int8_t> fuel, std:
       }
   // f_slope per (cell, neighbour): the same doubles as evaluating it per draw.
   slope_factor_.resize(slope_.size());
-  for (std::size_t i = 0; i < slope_.size(); ++i) slope_factor_[i] = f_slope(static_cast<double>(slope_[i]));
+  const long long n_slopes = static_cast<long long>(slope_.size());
+#pragma omp parallel for schedule(static)
+  for (long long i = 0; i < n_slopes; ++i)
+    slope_factor_[static_cast<std::size_t>(i)] = f_slope(static_cast<double>(slope_[static_cast<std::size_t>(i)]));
   const std::size_t total = static_cast<std::size_t>(R_) * ny * nx;
   burning_.assign(total, 0);
   arrived_.assign(total, std::numeric_limits<float>::infinity());
@@ -131,6 +139,42 @@ FireFront::FireFront(std::vector<float> dem, std::vector<std::int8_t> fuel, std:
   intensity_.assign(ny * nx, 0.0f);
   if (cfg_.rng_mode == "parallel")
     for (long r = 0; r < R_; ++r) spot_rngs_.emplace_back(static_cast<std::uint64_t>(cfg_.seed), std::vector<std::uint32_t>{static_cast<std::uint32_t>(r)});
+}
+
+void FireFront::set_realization_offset(long offset) {
+  real_offset_ = offset;
+  if (cfg_.rng_mode != "parallel") return;
+  spot_rngs_.clear();
+  for (long r = 0; r < R_; ++r)
+    spot_rngs_.emplace_back(static_cast<std::uint64_t>(cfg_.seed), std::vector<std::uint32_t>{static_cast<std::uint32_t>(offset + r)});
+}
+
+std::size_t FireFront::step_count(double t_start) const {
+  const double dt_step = std::min(60.0, std::max(1.0, cfg_.t_max_seconds / 200.0));
+  std::size_t n = 0;
+  for (double t = t_start; t <= t_start + cfg_.t_max_seconds + 1e-9; t += dt_step) ++n;
+  return n;
+}
+
+std::size_t FireFront::ros_reduction_count(double t_start) const {
+  // Replays the time loop of run(): the intensity (hence the ROS reduction)
+  // of a step is read by spotting and by snapshots; run() reads it once more
+  // for the result, which reduces only when the last step was not read.
+  const double dt_step = std::min(60.0, std::max(1.0, cfg_.t_max_seconds / 200.0));
+  const bool spotting = cfg_.spotting && cfg_.spotting_config.model == "randomfront";
+  std::size_t n = 0;
+  bool last_read = true;
+  double next_out = t_start;
+  for (double t = t_start; t <= t_start + cfg_.t_max_seconds + 1e-9; t += dt_step) {
+    bool read = spotting;
+    if (t >= next_out - 1e-9) {
+      read = true;
+      next_out += cfg_.output_interval_seconds;
+    }
+    n += read ? 1 : 0;
+    last_read = read;
+  }
+  return n + (last_read ? 0 : 1);
 }
 
 void FireFront::set_ignitions(const std::vector<std::pair<long, long>>& cells, double t0) {
@@ -313,6 +357,7 @@ void FireFront::ca_step_parallel(const float* ws, const float* wd, const float* 
     // Sweep and transfer only the rows of the padded burning bounding box.
     a.row0 = static_cast<int>(gr0);
     a.row1 = static_cast<int>(gr1);
+    a.real_offset = static_cast<std::uint64_t>(real_offset_);
     if (cuda::fire_ca_step(a)) {
       commit_and_intensity(ros_grid, mst, t, dt);
       return;
@@ -326,50 +371,47 @@ void FireFront::ca_step_parallel(const float* ws, const float* wd, const float* 
     return;
   }
   // Only the burning bounding box padded by one cell can receive fire.
-  const std::size_t wh = static_cast<std::size_t>(r1 - r0), ww = static_cast<std::size_t>(c1 - c0), wplane = wh * ww;
-  std::vector<float> ros_real(static_cast<std::size_t>(R_) * wplane, 0.0f);
-  const long long total = static_cast<long long>(R_) * static_cast<long long>(wplane);
+  // Pre-step burning state is read-only during the sweep and every target
+  // cell is owned by one iteration, so the result does not depend on the
+  // thread count.  Threads own whole window rows: each row loops over the
+  // realizations and keeps the per-cell maximum ROS directly in ros_grid
+  // (max is order-free), so no per-realization ROS buffer is allocated,
+  // zeroed and reduced every step.
   profile::ScopedPhase sweep_phase("fire.ca_sweep");
-  // Pre-step burning state is read-only during the sweep; every target cell
-  // is owned by one iteration, so the result is thread-count independent.
-#pragma omp parallel for schedule(static)
-  for (long long q = 0; q < total; ++q) {
-    const std::size_t real = static_cast<std::size_t>(q) / wplane, wcell = static_cast<std::size_t>(q) % wplane;
-    const std::size_t tgt = (static_cast<std::size_t>(r0) + wcell / ww) * nx_ + static_cast<std::size_t>(c0) + wcell % ww;
-    std::size_t off = real * plane;
-    if (burning_[off + tgt] || pending_[off + tgt] <= limit) continue;
-    int fj = fuel_[tgt];
-    if (fj == 0) continue;
-    long nr = static_cast<long>(tgt / nx_), nc = static_cast<long>(tgt % nx_);
-    float best_ros = 0.0f, pend = pending_[off + tgt];
-    for (int k = 0; k < 8; ++k) {
-      long r = nr - NEIGHBOR_DR[k], c = nc - NEIGHBOR_DC[k];
-      if (r < 0 || r >= static_cast<long>(ny_) || c < 0 || c >= static_cast<long>(nx_)) continue;
-      std::size_t src = static_cast<std::size_t>(r) * nx_ + static_cast<std::size_t>(c);
-      if (!burning_[off + src]) continue;
-      const double fw = wang ? f_wind_wang(NEIGHBOR_BEARING[k], wd[tgt], ws[tgt]) : f_wind_classic(NEIGHBOR_BEARING[k], wd[tgt], ws[tgt]);
-      const double fs = slope_factor_[src * 8 + static_cast<std::size_t>(k)], fm = f_moisture(mst[tgt]);
-      const double base = P_NOM[fuel_[src]][fj];
-      const double p = base <= 0.0 ? 0.0 : std::min(1.0, base * fw * fs * fm);
-      if (counter_uniform(static_cast<std::uint64_t>(cfg_.seed), step, real, src, static_cast<std::uint64_t>(k)) >= p) continue;
-      double rj = std::max(1e-5, NOMINAL_ROS[fj] * fw * fs * fm);
-      best_ros = std::max(best_ros, static_cast<float>(rj));
-      pend = std::min(pend, static_cast<float>(t + transition_time(rj, dx_, IS_DIAGONAL[k])));
+  const long long n_rows = static_cast<long long>(r1 - r0);
+  const std::uint64_t seed = static_cast<std::uint64_t>(cfg_.seed);
+  const std::size_t roff = static_cast<std::size_t>(real_offset_);
+#pragma omp parallel for schedule(dynamic, 2)
+  for (long long rr = 0; rr < n_rows; ++rr) {
+    const long nr = r0 + static_cast<long>(rr);
+    for (std::size_t real = 0; real < static_cast<std::size_t>(R_); ++real) {
+      const std::size_t off = real * plane;
+      for (long nc = c0; nc < c1; ++nc) {
+        const std::size_t tgt = static_cast<std::size_t>(nr) * nx_ + static_cast<std::size_t>(nc);
+        if (burning_[off + tgt] || pending_[off + tgt] <= limit) continue;
+        const int fj = fuel_[tgt];
+        if (fj == 0) continue;
+        float best_ros = 0.0f, pend = pending_[off + tgt];
+        for (int k = 0; k < 8; ++k) {
+          long r = nr - NEIGHBOR_DR[k], c = nc - NEIGHBOR_DC[k];
+          if (r < 0 || r >= static_cast<long>(ny_) || c < 0 || c >= static_cast<long>(nx_)) continue;
+          std::size_t src = static_cast<std::size_t>(r) * nx_ + static_cast<std::size_t>(c);
+          if (!burning_[off + src]) continue;
+          const double fw = wang ? f_wind_wang(NEIGHBOR_BEARING[k], wd[tgt], ws[tgt]) : f_wind_classic(NEIGHBOR_BEARING[k], wd[tgt], ws[tgt]);
+          const double fs = slope_factor_[src * 8 + static_cast<std::size_t>(k)], fm = f_moisture(mst[tgt]);
+          const double base = P_NOM[fuel_[src]][fj];
+          const double p = base <= 0.0 ? 0.0 : std::min(1.0, base * fw * fs * fm);
+          if (counter_uniform(seed, step, real + roff, src, static_cast<std::uint64_t>(k)) >= p) continue;
+          double rj = std::max(1e-5, NOMINAL_ROS[fj] * fw * fs * fm);
+          best_ros = std::max(best_ros, static_cast<float>(rj));
+          pend = std::min(pend, static_cast<float>(t + transition_time(rj, dx_, IS_DIAGONAL[k])));
+        }
+        pending_[off + tgt] = pend;
+        ros_grid[tgt] = std::max(ros_grid[tgt], best_ros);
+      }
     }
-    pending_[off + tgt] = pend;
-    ros_real[real * wplane + wcell] = best_ros;
   }
   sweep_phase.stop();
-  profile::ScopedPhase ros_phase("fire.ca_ros_max");
-  // Maximum over realizations per window cell (max is order-free).
-  const long long n_wcells = static_cast<long long>(wplane);
-#pragma omp parallel for schedule(static)
-  for (long long wcl = 0; wcl < n_wcells; ++wcl) {
-    const std::size_t wc = static_cast<std::size_t>(wcl);
-    const std::size_t c = (static_cast<std::size_t>(r0) + wc / ww) * nx_ + static_cast<std::size_t>(c0) + wc % ww;
-    for (std::size_t real = 0; real < static_cast<std::size_t>(R_); ++real) ros_grid[c] = std::max(ros_grid[c], ros_real[real * wplane + wc]);
-  }
-  ros_phase.stop();
   commit_and_intensity(ros_grid, mst, t, dt);
 }
 
@@ -413,6 +455,15 @@ void FireFront::commit_and_intensity(std::vector<float>& ros_grid, const float* 
 
 const std::vector<float>& FireFront::current_intensity() {
   if (!intensity_dirty_) return intensity_;
+  // MPI realization split: the step ROS is the maximum over the realizations
+  // of every rank (order-free, hence identical to the serial grid).  Only
+  // the intensity reads it, so the reduction runs here, once per read step,
+  // rather than after every CA step; every rank reads at the same steps
+  // (ros_reduction_count() replays them for ranks without realizations).
+  if (ros_reducer_) {
+    profile::ScopedPhase reduce_phase("fire.ros_allreduce");
+    ros_reducer_(intensity_ros_);
+  }
   const std::size_t plane = ny_ * nx_;
   const float* mst = intensity_mst_;
   const float* ros_grid = intensity_ros_.data();
@@ -563,7 +614,8 @@ FireResult FireFront::run(const std::vector<float>& ws, const std::vector<float>
   res.fire_probability = fire_probability();
   res.arrival_time = mean_arrival_time();
   res.intensity = current_intensity();
-  res.snapshots = snapshots_;
+  res.snapshots = std::move(snapshots_);  // run() is the last reader
+  snapshots_.clear();
   return res;
 }
 
@@ -626,9 +678,12 @@ std::vector<float> buoyancy_corrected_wind(const std::vector<float>& ws, const s
 // ----------------------------------------------------------------------- I/O
 namespace {
 std::vector<float> nan_grid(std::size_t n) { return std::vector<float>(n, std::nanf("")); }
-std::vector<Snapshot> snaps_or_final(const FireResult& r) {
+// The result's snapshots, or one final snapshot kept in ``fallback`` (no
+// copy of the snapshot maps when they exist).
+const std::vector<Snapshot>& snaps_or_final(const FireResult& r, std::vector<Snapshot>& fallback) {
   if (!r.snapshots.empty()) return r.snapshots;
-  return {Snapshot{0.0, r.fire_probability, r.intensity}};
+  fallback = {Snapshot{0.0, r.fire_probability, r.intensity}};
+  return fallback;
 }
 Json float_grid_json(const std::vector<float>& v, std::size_t ny, std::size_t nx) {
   Json rows = Json::array();
@@ -657,11 +712,12 @@ std::string now_iso_utc() {
 constexpr std::size_t kMaxFireMapChunkBytes = 256ULL * 1024ULL * 1024ULL;
 
 void write_netcdf(const std::string& path, const FireResult& r, const FireGridInfo& grid, const FireConfig& cfg,
-                  const std::optional<std::string>& t_start) {
+                  const std::optional<std::string>& t_start, const FireEncodedMaps* encoded) {
   const double dx = grid.dx, dy = grid.dy;
   fs::path p(path);
   if (p.has_parent_path()) fs::create_directories(p.parent_path());
-  auto snaps = snaps_or_final(r);
+  std::vector<Snapshot> final_snapshot;
+  const std::vector<Snapshot>& snaps = snaps_or_final(r, final_snapshot);
   const std::size_t nt = snaps.size(), ny = r.ny, nx = r.nx;
   std::string tmp = path + ".tmp";
   std::vector<float> prob, inten;
@@ -719,15 +775,22 @@ void write_netcdf(const std::string& path, const FireResult& r, const FireGridIn
       const std::vector<float>& values = std::string(name) == "lat" ? grid.lat : grid.lon;
       f.put_float(v, values.size() == ny * nx ? values : nan2);
     }
-    for (const auto& s : snaps) {
-      prob.insert(prob.end(), s.fire_probability.begin(), s.fire_probability.end());
-      inten.insert(inten.end(), s.intensity.begin(), s.intensity.end());
+    // Snapshots are concatenated with one parallel copy per snapshot.
+    const std::size_t map = ny * nx;
+    prob.resize(nt * map);
+    inten.resize(nt * map);
+    const long long n_snaps = static_cast<long long>(nt);
+#pragma omp parallel for schedule(static)
+    for (long long k = 0; k < n_snaps; ++k) {
+      const auto& s = snaps[static_cast<std::size_t>(k)];
+      std::copy(s.fire_probability.begin(), s.fire_probability.end(), prob.begin() + static_cast<long>(static_cast<std::size_t>(k) * map));
+      std::copy(s.intensity.begin(), s.intensity.end(), inten.begin() + static_cast<long>(static_cast<std::size_t>(k) * map));
     }
     // One (y, x) map per chunk (Python firefront_io map_chunks): snapshots
     // compress independently, in parallel when HDF5 direct writes exist.
     const bool map_chunks = nt > 0 && ny * nx * sizeof(float) <= kMaxFireMapChunkBytes;
     defer = map_chunks && h5direct::available();
-    int fp = f.def_var("fire_probability", nct::FLOAT, {"time", "y", "x"}, true);
+    int fp = f.def_var("fire_probability", nct::FLOAT, {"time", "y", "x"}, true, FIRE_MAP_DEFLATE_LEVEL);
     if (map_chunks) f.def_chunking(fp, {1, std::max<std::size_t>(ny, 1), std::max<std::size_t>(nx, 1)});
     f.att_text(fp, "units", "1");
     f.att_text(fp, "long_name", "probability of fire arrival (ensemble fraction)");
@@ -736,7 +799,7 @@ void write_netcdf(const std::string& path, const FireResult& r, const FireGridIn
     f.att_text(av, "units", "s");
     f.att_text(av, "long_name", "ensemble mean fire arrival time");
     f.put_float(av, r.arrival_time);
-    int iv = f.def_var("intensity", nct::FLOAT, {"time", "y", "x"}, true);
+    int iv = f.def_var("intensity", nct::FLOAT, {"time", "y", "x"}, true, FIRE_MAP_DEFLATE_LEVEL);
     if (map_chunks) f.def_chunking(iv, {1, std::max<std::size_t>(ny, 1), std::max<std::size_t>(nx, 1)});
     f.att_text(iv, "units", "kW m-1");
     f.att_text(iv, "long_name", "Byram fireline intensity");
@@ -746,8 +809,20 @@ void write_netcdf(const std::string& path, const FireResult& r, const FireGridIn
   if (defer) {
     profile::ScopedPhase chunk_phase("fire.write_chunks");
     bool ok = false;
-    if (auto w = h5direct::MapWriter::open(tmp))
-      ok = w->write_maps("fire_probability", 0, nt, prob.data(), nt) && w->write_maps("intensity", 0, nt, inten.data(), nt) && w->close();
+    if (auto w = h5direct::MapWriter::open(tmp)) {
+      // Chunks compressed on the MPI ranks are stored as they are; any
+      // variable without them (or with another pipeline) is encoded here.
+      auto store = [&](const char* name, const std::vector<float>& values) {
+        if (encoded) {
+          auto e = encoded->find(name);
+          if (e != encoded->end() && e->second.size() == nt &&
+              w->write_encoded(name, 0, e->second, nt, true, FIRE_MAP_DEFLATE_LEVEL, sizeof(float)))
+            return true;
+        }
+        return w->write_maps(name, 0, nt, values.data(), nt);
+      };
+      ok = store("fire_probability", prob) && store("intensity", inten) && w->close();
+    }
     if (!ok) {
       SPRTZ_LOG_WARN("SpritzFire: parallel chunk compression unavailable; writing snapshots with NetCDF-C");
       NcFile f = NcFile::open_write(tmp);
@@ -758,6 +833,110 @@ void write_netcdf(const std::string& path, const FireResult& r, const FireGridIn
   }
   fs::rename(tmp, path);
 }
+
+namespace {
+// MPI products without a rank-0 compression bottleneck.
+// Step 1: rank 0 decides (NetCDF interchange, HDF5 direct chunk writes,
+//         map-sized chunks) and broadcasts the number of snapshots nt.
+// Step 2: the 2 nt snapshot maps (m = 2 k + v, v = 0 fire_probability,
+//         1 intensity) are dealt cyclically (owner = m % size); rank 0 sends
+//         each owner the float32 values of its maps.
+// Step 3: every rank encodes its maps with the variables' filter pipeline
+//         (byte shuffle + deflate FIRE_MAP_DEFLATE_LEVEL) and rank 0
+//         collects the chunks.  The stored bytes equal those of a serial
+//         write; rank 0 still holds the raw maps for any fallback.
+void distribute_fire_map_encoding(const FireResult* root_result, bool netcdf, FireEncodedMaps& encoded) {
+  auto& par = Parallel::instance();
+  const int size = par.size(), rank = par.rank();
+  std::vector<Snapshot> fallback;
+  const std::vector<Snapshot>* snaps = root_result ? &snaps_or_final(*root_result, fallback) : nullptr;
+  std::vector<double> info(3, 0.0);
+  if (root_result) {
+    const std::size_t cells = root_result->ny * root_result->nx;
+    const bool ok = netcdf && h5direct::available() && !snaps->empty() && cells > 0 && cells * sizeof(float) <= kMaxFireMapChunkBytes;
+    info = {ok ? 1.0 : 0.0, static_cast<double>(snaps->size()), static_cast<double>(cells)};
+  }
+  par.bcast(info);
+  if (info[0] == 0.0) return;
+  profile::ScopedPhase phase("fire.encode_chunks");
+  const std::size_t nt = static_cast<std::size_t>(info[1]), cells = static_cast<std::size_t>(info[2]), n_maps = 2 * nt;
+  const std::size_t bytes = cells * sizeof(float);
+  constexpr int TAG = 7102;
+  auto map_of = [&](std::size_t m) -> const std::vector<float>& {
+    const Snapshot& s = (*snaps)[m / 2];
+    return m % 2 == 0 ? s.fire_probability : s.intensity;
+  };
+  std::vector<std::size_t> mine;
+  for (std::size_t m = static_cast<std::size_t>(rank); m < n_maps; m += static_cast<std::size_t>(size)) mine.push_back(m);
+  std::vector<std::string> raw(mine.size());
+  if (par.is_root()) {
+    for (std::size_t m = 0; m < n_maps; ++m) {
+      const int owner = static_cast<int>(m % static_cast<std::size_t>(size));
+      if (owner == 0) continue;
+      const std::vector<float>& v = map_of(m);
+      if (v.size() != cells) throw DataFormatError("SpritzFire snapshot map has an unexpected size");
+      par.send(std::string(reinterpret_cast<const char*>(v.data()), bytes), owner, TAG);
+    }
+  } else {
+    for (auto& text : raw) par.recv(text, 0, TAG);
+  }
+  std::vector<std::vector<unsigned char>> chunks(mine.size());
+  const long long n_mine = static_cast<long long>(mine.size());
+#pragma omp parallel for schedule(dynamic, 1)
+  for (long long jl = 0; jl < n_mine; ++jl) {
+    const std::size_t j = static_cast<std::size_t>(jl);
+    const unsigned char* data = par.is_root() ? reinterpret_cast<const unsigned char*>(map_of(mine[j]).data())
+                                              : reinterpret_cast<const unsigned char*>(raw[j].data());
+    chunks[j] = h5direct::encode_chunk(data, bytes, sizeof(float), true, FIRE_MAP_DEFLATE_LEVEL);
+  }
+  // Packed payload: per map, its index and byte count (uint64), then bytes.
+  std::string packed;
+  auto put = [&packed](std::uint64_t v) { packed.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
+  for (std::size_t j = 0; j < mine.size(); ++j) {
+    put(mine[j]);
+    put(chunks[j].size());
+    packed.append(reinterpret_cast<const char*>(chunks[j].data()), chunks[j].size());
+  }
+  if (!par.is_root()) {
+    par.send(packed, 0, TAG);
+    return;
+  }
+  auto& prob = encoded["fire_probability"];
+  auto& inten = encoded["intensity"];
+  prob.assign(nt, {});
+  inten.assign(nt, {});
+  auto unpack = [&](const std::string& text) {
+    std::size_t at = 0;
+    auto get = [&]() {
+      std::uint64_t v = 0;
+      if (at + sizeof(v) > text.size()) throw DataFormatError("truncated SpritzFire chunk payload");
+      std::memcpy(&v, text.data() + at, sizeof(v));
+      at += sizeof(v);
+      return static_cast<std::size_t>(v);
+    };
+    while (at < text.size()) {
+      const std::size_t m = get(), n = get();
+      if (m >= n_maps || at + n > text.size()) throw DataFormatError("corrupt SpritzFire chunk payload");
+      auto& dst = (m % 2 == 0 ? prob : inten)[m / 2];
+      dst.assign(text.begin() + static_cast<long>(at), text.begin() + static_cast<long>(at + n));
+      at += n;
+    }
+  };
+  unpack(packed);
+  for (int q = 1; q < size; ++q) {
+    std::string text;
+    par.recv(text, q, TAG);
+    unpack(text);
+  }
+  // A failed encoding (empty chunk) makes rank 0 encode everything itself.
+  for (const auto* v : {&prob, &inten})
+    for (const auto& c : *v)
+      if (c.empty()) {
+        encoded.clear();
+        return;
+      }
+}
+}  // namespace
 
 void write_json_result(const std::string& path, const FireResult& r) {
   Json j = Json::object();
@@ -918,8 +1097,11 @@ FireGridInfo fire_grid_info(const SuiteConfig& config) {
     const std::size_t ny = static_cast<std::size_t>(config.grid.ny), nx = static_cast<std::size_t>(config.grid.nx);
     g.lat.resize(ny * nx);
     g.lon.resize(ny * nx);
-    for (std::size_t r = 0; r < ny; ++r)
-      for (std::size_t c = 0; c < nx; ++c) {
+    // Cells are independent (const projection): rows run in parallel.
+    const long long n_rows = static_cast<long long>(ny);
+#pragma omp parallel for schedule(static)
+    for (long long row = 0; row < n_rows; ++row)
+      for (std::size_t c = 0, r = static_cast<std::size_t>(row); c < nx; ++c) {
         auto [lon, lat] = proj.inverse(g.x0 + static_cast<double>(c) * g.dx, g.y0 + static_cast<double>(r) * g.dy);
         g.lat[r * nx + c] = static_cast<float>(lat);
         g.lon[r * nx + c] = static_cast<float>(lon);
@@ -956,11 +1138,11 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
   std::vector<float> ws(ny * nx, static_cast<float>(run_val("default_fire_wind_speed", 4.0)));
   std::vector<float> wd(ny * nx, static_cast<float>(run_val("default_fire_wind_dir_rad", 1.5707963267948966)));
   fs::path fire_path = out / (interchange == "netcdf" ? "firefront.nc" : "firefront.json");
-  auto write_products = [&](const FireResult& r) {
+  auto write_products = [&](const FireResult& r, const FireEncodedMaps* encoded = nullptr) {
     profile::ScopedPhase write_phase("fire.write_products");
     {
       profile::ScopedPhase p1(interchange == "netcdf" ? "fire.write_netcdf" : "fire.write_json");
-      if (interchange == "netcdf") write_netcdf(fire_path.string(), r, grid_info, fire, schedule.origin_iso);
+      if (interchange == "netcdf") write_netcdf(fire_path.string(), r, grid_info, fire, schedule.origin_iso, encoded);
       else write_json_result(fire_path.string(), r);
     }
     {
@@ -971,20 +1153,66 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
     write_json_file((out / "fire_perimeter.geojson").string(), geojson_perimeters(r.snapshots, ny, nx, 0.5));
   };
   if (allow_mpi && par.size() > 1 && fire.parallel != "serial") {
-    // firefront_mpi.run_mpi: ceil-chunk realization split with seed + rank
-    // (statistically, not bitwise, equivalent to serial), configured wind,
-    // rank-0 intensity and realization-weighted snapshots; rank 0 writes.
+    // firefront_mpi.run_mpi.  rng_mode "numpy": ceil-chunk realization split
+    // with seed + rank (statistically, not bitwise, equivalent to serial).
+    // rng_mode "parallel": every draw is keyed by the global realization
+    // index, so balanced blocks keep the configured seed, the per-step ROS
+    // grid (the only coupling between realizations: intensity, spotting) is
+    // max-reduced over ranks, and snapshot probabilities are combined from
+    // integer counts, which makes the products bit-identical to serial.
+    // Configured wind; rank 0 writes.
+    const bool exact = fire.rng_mode == "parallel";
     const long total = fire.realizations, size = par.size(), rank = par.rank();
-    const long chunk = (total + size - 1) / size, start = rank * chunk, end = std::min(total, start + chunk);
+    long start, end;
+    if (exact) {
+      const long base = total / size, rem = total % size;
+      start = rank * base + std::min(rank, rem);
+      end = start + base + (rank < rem ? 1 : 0);
+    } else {
+      const long chunk = (total + size - 1) / size;
+      start = rank * chunk;
+      end = std::min(total, start + chunk);
+    }
     const long local_n = std::max(0L, end - start);
     FireConfig local = fire;
     local.realizations = std::max(local_n, 1L);
-    local.seed = fire.seed + rank;
-    SPRTZ_LOG_INFO("SpritzFire: MPI rank %ld realizations [%ld, %ld) seed=%lld", rank, start, end, local.seed);
+    if (!exact) local.seed = fire.seed + rank;
+    SPRTZ_LOG_INFO("SpritzFire: MPI rank %ld realizations [%ld, %ld) seed=%lld%s", rank, start, end, local.seed,
+                   exact ? " (global realization streams)" : "");
     FireFront front(std::vector<float>(ny * nx, 0.0f), std::vector<std::int8_t>(ny * nx, 3), ny, nx, local, cell_dx);
     if (!schedule.cells.empty()) front.schedule_ignitions(schedule.cells);
     const std::size_t cells = ny * nx, nranks = static_cast<std::size_t>(size);
+    // Max-reduce only the rows that are non-zero on some rank (the union of
+    // the burning windows); the row range itself is max-reduced first.
+    auto reduce_ros = [&par, ny, nx](std::vector<float>& ros) {
+      long long b[2] = {-static_cast<long long>(ny), -1};  // {-first row, last row}
+      for (std::size_t r = 0; r < ny; ++r) {
+        const float* row = ros.data() + r * nx;
+        if (std::any_of(row, row + nx, [](float v) { return v != 0.0f; })) {
+          if (b[1] < 0) b[0] = -static_cast<long long>(r);
+          b[1] = static_cast<long long>(r);
+        }
+      }
+      par.allreduce_max(b, 2);
+      if (b[1] >= -b[0]) {
+        const std::size_t r0 = static_cast<std::size_t>(-b[0]), r1 = static_cast<std::size_t>(b[1]) + 1;
+        par.allreduce_max(ros.data() + r0 * nx, (r1 - r0) * nx);
+      }
+    };
+    if (exact) {
+      front.set_realization_offset(start);
+      front.set_ros_reducer(reduce_ros);
+    }
     FireResult local_result;
+    if (exact && local_n == 0) {
+      // More ranks than realizations: take part in every ROS reduction.
+      // The reduction is in place, so the buffer is cleared before each one.
+      std::vector<float> zeros(cells, 0.0f);
+      for (std::size_t s = front.ros_reduction_count(0.0); s > 0; --s) {
+        std::fill(zeros.begin(), zeros.end(), 0.0f);
+        reduce_ros(zeros);
+      }
+    }
     if (local_n > 0) local_result = front.run(ws, wd, nullptr, 0.0, use_gpu);
     // Each rank ships only the bounding box of its burning cells (burning is
     // monotone, so the final box covers every snapshot): outside it burning,
@@ -1015,9 +1243,21 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
       };
       for (long q = 0; q < local_n; ++q) window(front.burning(), static_cast<std::size_t>(q) * cells);
       for (long q = 0; q < local_n; ++q) window(front.arrived(), static_cast<std::size_t>(q) * cells);
-      for (std::size_t k = 0; k < n_snap; ++k) window(local_result.snapshots[k].fire_probability, 0);
+      if (exact) {
+        // Integer burning counts (probability x local realizations, exact).
+        for (std::size_t k = 0; k < n_snap; ++k) {
+          const auto& pk = local_result.snapshots[k].fire_probability;
+          for (long rr = r0; rr < r1; ++rr)
+            for (long cc = c0; cc < c1; ++cc)
+              payload.push_back(std::nearbyint(static_cast<double>(pk[static_cast<std::size_t>(rr) * nx + static_cast<std::size_t>(cc)]) *
+                                               static_cast<double>(local_n)));
+        }
+      } else {
+        for (std::size_t k = 0; k < n_snap; ++k) window(local_result.snapshots[k].fire_probability, 0);
+      }
     }
     constexpr int FIRE_MPI_TAG = 7101;
+    FireResult root_result;
     if (!par.is_root()) par.send(payload, 0, FIRE_MPI_TAG);
     if (par.is_root()) {
       std::vector<std::vector<double>> parts(nranks);
@@ -1081,8 +1321,8 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
           Snapshot snap;
           snap.t = local_result.snapshots[k].t;
           snap.intensity = local_result.snapshots[k].intensity;
-          // Realization-weighted mean in rank order; ranks contribute exact
-          // zeros outside their window, which leave the double sum unchanged.
+          // Realization-weighted mean in rank order (counts in exact mode);
+          // ranks contribute exact zeros outside their window.
           std::vector<double> weighted(cells, 0.0);
           for (const Part& m : meta) {
             if (m.n <= 0) continue;
@@ -1090,7 +1330,7 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
             for (long rr = m.r0; rr < m.r1; ++rr)
               for (long cc = m.c0; cc < m.c1; ++cc)
                 weighted[static_cast<std::size_t>(rr) * nx + static_cast<std::size_t>(cc)] +=
-                    static_cast<double>(m.n) * pk[static_cast<std::size_t>((rr - m.r0) * (m.c1 - m.c0) + (cc - m.c0))];
+                    (exact ? 1.0 : static_cast<double>(m.n)) * pk[static_cast<std::size_t>((rr - m.r0) * (m.c1 - m.c0) + (cc - m.c0))];
           }
           snap.fire_probability.assign(cells, 0.0f);
           for (std::size_t c = 0; c < cells; ++c) snap.fire_probability[c] = static_cast<float>(weighted[c] / static_cast<double>(total));
@@ -1098,16 +1338,23 @@ Json run_workflow(const SuiteConfig& config, const std::string& output_dir, cons
         }
       }
       fs::create_directories(out);
-      write_products(r);
+      root_result = std::move(r);
     }
+    // Snapshot maps are compressed by all ranks (distribute_fire_map_encoding)
+    // before rank 0 writes the products.
+    FireEncodedMaps encoded;
+    distribute_fire_map_encoding(par.is_root() ? &root_result : nullptr, interchange == "netcdf", encoded);
+    if (par.is_root()) write_products(root_result, encoded.empty() ? nullptr : &encoded);
     par.barrier();
     result.set("firefront", fire_path.string());
     result.set("fire_perimeter", (out / "fire_perimeter.geojson").string());
     result.set("parallel", "mpi");
     return result;
   }
+  profile::ScopedPhase setup_phase("fire.setup");
   FireFront front(std::vector<float>(ny * nx, 0.0f), std::vector<std::int8_t>(ny * nx, 3), ny, nx, fire, cell_dx);
   if (!schedule.cells.empty()) front.schedule_ignitions(schedule.cells);
+  setup_phase.stop();
   profile::ScopedPhase run_phase("fire.run");
   FireResult r = front.run(ws, wd, nullptr, 0.0, use_gpu);
   run_phase.stop();

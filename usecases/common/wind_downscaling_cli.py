@@ -678,20 +678,24 @@ def _deflate_level_arg(value: str) -> int:
 FRAME_DECOMPOSITIONS = ("auto", "frames", "rows")
 
 
-def _frame_decomposition(requested: str | None, n_frames: int, mpi_size: int) -> str:
+def _frame_decomposition(requested: str | None, n_frames: int, mpi_size: int, coupled_physics: bool = False) -> str:
     """Resolve the time-frame work decomposition.
 
     ``frames`` gives whole time frames to MPI ranks and rank-local workers
     (embarrassingly parallel, one gather per batch).  ``rows`` splits the
-    target rows of every frame across ranks.  ``auto`` picks ``frames``
-    whenever there are at least as many frames as MPI ranks.  Other
-    decomposition names accepted by the shared CLI map to ``auto``.
+    target rows of every frame across ranks, but only for the IDW stage: the
+    row-coupled wind physics (mass consistency, shear) runs on the gathered
+    field on rank 0.  ``auto`` picks ``frames`` whenever there are at least
+    as many frames as MPI ranks, or when that physics is enabled and there is
+    more than one frame (whole frames are then faster even with idle ranks).
+    Other decomposition names accepted by the shared CLI map to ``auto``.
+    Both decompositions give identical products.
     """
     mode = (requested or "auto").lower()
     if mode not in FRAME_DECOMPOSITIONS:
         mode = "auto"
     if mode == "auto":
-        return "frames" if n_frames >= mpi_size else "rows"
+        return "frames" if n_frames >= mpi_size or (coupled_physics and n_frames > 1) else "rows"
     return mode
 
 
@@ -869,7 +873,9 @@ def run_workflow(
         # several frames on worker processes and a single frame on kernel
         # threads.
         thread_ctx = ThreadContext("processes" if len(frame_specs) > 1 else "threads", thread_ctx.workers)
-    decomposition = _frame_decomposition(getattr(args, "decomposition", "auto"), len(frame_specs), mpi_ctx.size)
+    decomposition = _frame_decomposition(
+        getattr(args, "decomposition", "auto"), len(frame_specs), mpi_ctx.size, coupled_physics=bool(getattr(args, "advanced_physics", False))
+    )
     # "processes" parallelises whole frames; "threads" parallelises the
     # NumPy kernels inside each frame (set_kernel_threads).
     frame_processes = decomposition == "frames" and thread_ctx.active and thread_ctx.mode == "processes"

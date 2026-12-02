@@ -71,6 +71,23 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang|IntelLLVM")
   target_compile_options(sprtzpp_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 endif()
 
+# Older standard libraries (GCC 8, the system compiler of many HPC modules):
+# std::filesystem lives in libstdc++fs, and floating-point std::to_chars is
+# missing (json.cpp then uses a correctly rounded snprintf/strtod search for
+# the shortest round-trip digits, which gives the same text).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9.1)
+  target_link_libraries(sprtzpp_core PUBLIC stdc++fs)
+endif()
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_FLAGS "${CMAKE_CXX17_STANDARD_COMPILE_OPTION}")
+check_cxx_source_compiles("#include <charconv>
+int main() { char b[64]; double v = 0.1; auto r = std::to_chars(b, b + 64, v, std::chars_format::scientific); return r.ptr == b; }"
+  SPRTZPP_HAVE_FP_TO_CHARS)
+unset(CMAKE_REQUIRED_FLAGS)
+if(SPRTZPP_HAVE_FP_TO_CHARS)
+  target_compile_definitions(sprtzpp_core PRIVATE SPRTZPP_HAVE_FP_TO_CHARS=1)
+endif()
+
 include(SprtzppDependencies)
 sprtzpp_use_netcdf(sprtzpp_core)
 sprtzpp_use_mpi(sprtzpp_core)

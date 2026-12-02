@@ -244,7 +244,14 @@ partitioned across ranks. Every cell value is computed independently, so rank
 serial one. Worker ranks never open the writer. Earlier versions fell back to
 the receptor loop under MPI and wrote one table row per grid cell (for example
 1.4 million receptors for a 201 x 201 x 35 grid). `sprtzpp` uses the same
-decomposition.
+decomposition for the values, but rank 0 no longer compresses every map
+itself: the 3 × nz maps of each output time (concentration, dry and wet flux
+per level) are dealt cyclically to the ranks, transposed from row blocks to
+whole maps with one `alltoallv`, masked and compressed by their owners with the
+variables' filter pipeline, and stored by rank 0 as encoded chunks (HDF5
+direct chunk writes). The file is identical to a serial write; at 32 ranks
+this removed 12 s of serial compression from a 24-output UC02 run (see
+[mpi_scaling.md](mpi_scaling.md)).
 
 ## Particle backend schema
 
@@ -304,6 +311,38 @@ source_seed = base_seed + source_index * 1000003
 
 This means each source receives the same random stream regardless of the number of MPI ranks. The final result is therefore reproducible across serial and MPI layouts, subject to ordinary floating-point behavior.
 
+With the opt-in `run.particle_rng_mode = "parallel"` a second, block-level
+seeding layer is added: the particles of a source are cut into fixed blocks of
+`run.particle_rng_block_size` particles (default 4096) and block b uses
+`SeedSequence(source_seed_at_output, spawn_key=(b,))`. Block boundaries depend
+only on the particle count, so the C++ implementation draws and advects
+blocks on OpenMP threads with results that do not depend on the thread count
+and equal the Python ones. Results differ from the default sequential stream
+(statistically equivalent), and the mode is recorded in NetCDF products.
+
+### Exact block split with parallel streams
+
+With `run.particle_rng_mode = "parallel"` and more than one rank the unit of
+MPI work is the particle block, not the source; the split is bit-identical
+to a serial run for any rank count (Python and sprtzpp):
+
+1. Every rank processes every source and advects the contiguous range of the
+   source's blocks given by the balanced partition of the block count.
+2. Point receptors: the weights of the particles inside each receptor radius
+   are gathered to rank 0 in rank (hence global particle) order and summed
+   pairwise, as `np.sum` does in a serial run.
+3. Grid tally (sprtzpp): the work is cut into units (grid row, level). The
+   global per-row particle counts (`allreduce`) give each unit a cost, and
+   contiguous unit ranges of equal cost go to the ranks. Each in-grid particle
+   (bin, height, weight) is routed with one `alltoallv` to the ranks that own
+   a unit of its row, keeping particle order. Every unit then sums its
+   particles in global order on the owner's OpenMP team. Python gathers the
+   particle states instead and tallies on rank 0.
+4. Dense NetCDF output (sprtzpp): grid level k belongs to rank k mod size.
+   Unit rows are routed to their level owner, which adds them over the
+   sources in source order and compresses the level's maps. Rank 0 stores
+   the encoded chunks.
+
 ### Why sources rather than particles are partitioned
 
 Partitioning by source has several practical benefits:
@@ -313,7 +352,9 @@ Partitioning by source has several practical benefits:
 - It preserves deterministic seeding by source index.
 - It works well for multi-source fire, industrial, and area-source cases.
 
-For future very large single-source simulations, a particle-block decomposition could be added. That would require a second deterministic seeding layer by source and block index.
+Very large single-source simulations use the block-level streams above,
+which split one source over OpenMP threads and, with the exact block split,
+over MPI ranks.
 
 ## Workflow-level schema
 
@@ -480,13 +521,17 @@ run. Rank 0 receives the frames, restores time order, and writes.
 
 | Option | Values | Meaning |
 |---|---|---|
-| `--decomposition` | `auto` (default), `frames`, `rows` | `auto` selects `frames` when there are at least as many frames as MPI ranks, otherwise `rows` (target rows of one frame per rank; rank 0 gathers the raw IDW rows *before* the row-coupled physics). |
+| `--decomposition` | `auto` (default), `frames`, `rows` | `auto` selects `frames` when there are at least as many frames as MPI ranks, or when the row-coupled advanced physics is enabled and there is more than one frame (whole frames are then faster even with idle ranks), otherwise `rows` (target rows of one frame per rank; rank 0 gathers the raw IDW rows *before* the row-coupled physics). |
 | `--thread-backend` | `serial`, `threads`, `processes`, `auto` | Python: `processes` downscales frames in worker processes; `threads` parallelises the mass-consistency planes inside each frame (NumPy releases the GIL); `auto` uses processes for more than one frame. C++ uses OpenMP over frames (`OMP_NUM_THREADS`). |
 | `--checkpoint-interval` | integer ≥ 0, default `6` | Persist completed frames every N frames (0 = final write only). The first write creates the product atomically (temporary file + rename). Later checkpoints **append** only the new frames to the unlimited `time` dimension, so total output I/O is O(frames). |
 | `--netcdf-deflate-level` | 0–9, default `4` | zlib level of every product variable; 0 disables compression. |
 
-WRF reading stays serial in both implementations because NetCDF-C/HDF5 is not
-thread-safe. If one rank fails (bad input, I/O error), the CLI calls
+NetCDF-C/HDF5 is not thread-safe, so Python reads WRF files serially. sprtzpp
+loads the frames of a batch on concurrent threads: library calls are
+serialised by one lock, but the compressed chunks of the large WRF variables
+are fetched raw (`H5Dread_chunk`) and inflated, unshuffled and converted on
+the OpenMP team outside the lock, which gives the same values as NetCDF-C.
+If one rank fails (bad input, I/O error), the CLI calls
 `MPI_Abort` (Python `MPIContext.abort`, C++ `Parallel::abort`), so peers do not
 hang in a collective until the scheduler's wall-clock limit.
 
@@ -520,7 +565,7 @@ SpritzParticles:  receptor/grid total reduction
 SpritzFirefront:  ensemble statistic reduction
 ```
 
-The scheduler should prefer decompositions that maximize arithmetic intensity and minimize communication. For Gaussian runs, scaling is best when receptor count is large relative to MPI ranks. For particles, source decomposition scales best with multiple similarly weighted sources; single dominant sources need particle-block decomposition for useful speedup.
+The scheduler should prefer decompositions that maximize arithmetic intensity and minimize communication. For Gaussian runs, scaling is best when receptor count is large relative to MPI ranks. For particles, source decomposition scales best with multiple similarly weighted sources; single dominant sources need particle-block decomposition (`run.particle_rng_mode = "parallel"`, the exact block split above) for useful speedup. MPI start-up costs about 1-2 s per run (more without care for the runtime library path, see [mpi_scaling.md](mpi_scaling.md)), so short runs gain little from many ranks.
 
 ## Practical recommendations
 

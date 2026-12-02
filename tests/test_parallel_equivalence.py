@@ -191,8 +191,10 @@ needs_cpp = pytest.mark.skipif(not BIN or not Path(BIN).exists(), reason="SPRTZP
         (2, 3, []),
         (1, 2, ["--decomposition", "rows"]),
         (1, 1, ["--checkpoint-interval", "1"]),
+        (1, 3, ["--checkpoint-interval", "1"]),
     ],
-    ids=["serial", "omp4-frames", "omp4-rows", "mpi2-frames", "mpi3xomp2-frames", "mpi2-rows", "checkpoint-every-frame"],
+    ids=["serial", "omp4-frames", "omp4-rows", "mpi2-frames", "mpi3xomp2-frames", "mpi2-rows", "checkpoint-every-frame",
+         "mpi3-frames-checkpoint-every-frame"],
 )
 def test_sprtzpp_parallel_matches_python_serial(
     tmp_path: Path, serial_product: tuple[Path, Path], threads: int, ranks: int, extra: list[str]

@@ -1,0 +1,17 @@
+host,model,threads,median_s,best_s,runs,speedup,efficiency,parity,max_abs_diff,status
+previous code,spritzmet,1,30.0867,30.0169,3,1.0,1.0,n/a,nan,0
+previous code,spritzmet,2,16.5485,16.4788,3,1.8181,0.909,ok,0.0,0
+previous code,spritzmet,4,9.9321,9.9166,3,3.0293,0.7573,ok,0.0,0
+previous code,spritzmet,8,6.8345,6.7991,3,4.4022,0.5503,ok,0.0,0
+previous code,particles,1,18.2376,18.1718,3,1.0,1.0,n/a,nan,0
+previous code,particles,2,10.1062,10.0951,3,1.8046,0.9023,ok,0.0,0
+previous code,particles,4,6.059,6.0586,3,3.01,0.7525,ok,0.0,0
+previous code,particles,8,5.258,5.2348,3,3.4685,0.4336,ok,0.0,0
+previous code,gaussian,1,20.2289,20.1464,3,1.0,1.0,n/a,nan,0
+previous code,gaussian,2,10.4511,10.4485,3,1.9356,0.9678,ok,0.0,0
+previous code,gaussian,4,6.0912,6.0777,3,3.321,0.8303,ok,0.0,0
+previous code,gaussian,8,3.8076,3.7891,3,5.3128,0.6641,ok,0.0,0
+previous code,spritzfire,1,4.3507,4.3506,3,1.0,1.0,n/a,nan,0
+previous code,spritzfire,2,2.7471,2.7461,3,1.5838,0.7919,ok,0.0,0
+previous code,spritzfire,4,1.9556,1.955,3,2.2248,0.5562,ok,0.0,0
+previous code,spritzfire,8,1.6058,1.604,3,2.7094,0.3387,ok,0.0,0

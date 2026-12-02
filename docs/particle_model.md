@@ -34,7 +34,24 @@ JSON can select particles without a CLI override:
 }
 ```
 
-`sprtz-particles` remains as a compatibility alias for older scripts and forces the same particle backend. The particle backend is deterministic for a fixed seed. Relevant `run` keys are `particles`, `seed`, `particle_duration_s`, `particle_advection_steps`, `particle_kx_m2_s`, `particle_ky_m2_s`, `particle_kz_m2_s`, `particle_sigma_h`, `particle_sigma_z`, `particle_receptor_radius`, `particle_vertical_boundary`, `particle_top_boundary`, and `particle_top_m`.
+`sprtz-particles` remains as a compatibility alias for older scripts and forces the same particle backend. The particle backend is deterministic for a fixed seed. Relevant `run` keys are `particles`, `seed`, `particle_duration_s`, `particle_advection_steps`, `particle_kx_m2_s`, `particle_ky_m2_s`, `particle_kz_m2_s`, `particle_sigma_h`, `particle_sigma_z`, `particle_receptor_radius`, `particle_vertical_boundary`, `particle_top_boundary`, `particle_top_m`, `particle_rng_mode`, and `particle_rng_block_size`.
+
+`particle_rng_mode` selects the random streams. `numpy` (default) draws every
+particle of a source and output time from one sequential
+`default_rng(seed_i)` stream. `parallel` (opt-in) cuts the particles into
+fixed blocks of `particle_rng_block_size` particles (default 4096); block b
+draws its travel times, initial heights, optional source-area spread and
+every displacement from `default_rng(SeedSequence(seed_i, spawn_key=(b,)))`.
+Within a block the order is travel, z, x, y spread, then dx, dy, dz for each
+advection step. The block layout depends only on the particle count, so the
+C++ implementation advects blocks on separate OpenMP threads with results
+that do not depend on the thread count and that equal the Python ones.
+`parallel` is statistically equivalent to `numpy` but not bitwise equal; NetCDF
+products record it in the global attributes `particle_rng_mode` and
+`particle_rng_block_size`. Example: `examples/particles_parallel_rng.json`.
+Splitting one seed into many hashed, independently seeded streams is the
+standard way to obtain reproducible parallel random numbers (Salmon et al.,
+2011; L'Ecuyer et al., 2017).
 
 Horizontal and vertical turbulent diffusion use a Fickian random walk in each
 advection substep:
@@ -74,6 +91,13 @@ a clean-room CALPUFF-style binary concentration export with the same horizontal,
 vertical, and temporal axes as NetCDF-CF output. NetCDF-CF remains the canonical
 Sprtz interchange.
 
+Parallel execution: with the default `numpy` streams MPI ranks own whole
+sources. With `run.particle_rng_mode = "parallel"` the particles of every
+source are cut into fixed blocks with their own spawned streams, and both
+OpenMP threads and MPI ranks split the blocks; the MPI tally keeps the serial
+particle order, so products are bit-identical to a serial run for any number
+of ranks (`docs/parallelization.md`, `docs/mpi_scaling.md`).
+
 Scientific scope: this is an interoperability-ready particle module for teaching, sensitivity tests, and migration scaffolding. Operational use needs independent validation and a documented acceptance envelope.
 
 ## References
@@ -82,4 +106,6 @@ Scientific scope: this is an interoperability-ready particle module for teaching
 - Draxler, R. R., and Hess, G. D. (1998). An overview of the HYSPLIT_4 modelling system for trajectories, dispersion, and deposition. Australian Meteorological Magazine, 47(4), 295-308.
 - Stohl, A., Forster, C., Frank, A., Seibert, P., and Wotawa, G. (2005). Technical note: The Lagrangian particle dispersion model FLEXPART version 6.2. Atmospheric Chemistry and Physics, 5, 2461-2474.
 - Courant, R., Friedrichs, K., and Lewy, H. (1928). Uber die partiellen Differenzengleichungen der mathematischen Physik. Mathematische Annalen, 100, 32-74.
+- Salmon, J. K., Moraes, M. A., Dror, R. O., and Shaw, D. E. (2011). Parallel random numbers: as easy as 1, 2, 3. Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis (SC11), 16:1-16:12.
+- L'Ecuyer, P., Munger, D., Oreshkin, B., and Simard, R. (2017). Random numbers for parallel computers: requirements and methods, with emphasis on GPUs. Mathematics and Computers in Simulation, 135, 3-17.
 - LeVeque, R. J. (1997). Wave propagation algorithms for multidimensional hyperbolic systems. Journal of Computational Physics, 131(2), 327-353.

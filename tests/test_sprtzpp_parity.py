@@ -39,6 +39,9 @@ CASES = [
     ("wildfire_scenario.json", "fire+puff", "netcdf"),
     # Opt-in counter-based RNG with RandomFront spotting.
     ("wildfire_scenario_parallel.json", "firefront", "netcdf"),
+    # Opt-in per-block particle streams: dense grid + receptor output.
+    ("particles_parallel_rng.json", "particles", "netcdf"),
+    ("particles_parallel_rng.json", "particles", "json"),
 ]
 
 
@@ -59,6 +62,25 @@ def test_sprtzpp_matches_python(tmp_path: Path, example: str, backend: str, inte
     assert reports
     failures = [(r.name, r.messages[:3]) for r in reports if not r.ok]
     assert not failures, failures
+
+
+@pytest.mark.parametrize("example,backend", [("particles_parallel_rng.json", "particles"), ("wildfire_scenario_parallel.json", "firefront")])
+def test_sprtzpp_parallel_rng_thread_independent(tmp_path: Path, example: str, backend: str) -> None:
+    """Order-independent random streams: products do not depend on the OpenMP thread count."""
+    config = REPO / "examples" / example
+    outputs = []
+    for threads in (1, 3):
+        out = tmp_path / f"omp{threads}"
+        env = dict(os.environ, OMP_NUM_THREADS=str(threads))
+        subprocess.run(
+            [str(BIN), "run", str(config), "--output-dir", str(out), "--backend", backend, "--threads", str(threads)],
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+        outputs.append(out)
+    reports = compare_path(outputs[0], outputs[1], rtol=0.0, atol=0.0)
+    assert reports and all(r.ok for r in reports), [(r.name, r.messages[:3]) for r in reports if not r.ok]
 
 
 def test_sprtzpp_validate_and_doctor() -> None:

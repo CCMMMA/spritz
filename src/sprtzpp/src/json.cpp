@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -387,8 +388,22 @@ std::string py_float_repr(double value) {
   if (value == 0.0) return std::signbit(value) ? "-0.0" : "0.0";
   // Shortest round-trip digits in scientific form: d.ddddde[+-]x
   char buf[64];
+#if defined(SPRTZPP_HAVE_FP_TO_CHARS)
   auto res = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
   std::string sci(buf, res.ptr);
+#else
+  // No floating-point to_chars (GCC < 11): the shortest precision whose
+  // correctly rounded %e text parses back to the same double. Correct
+  // rounding picks the closest candidate, as to_chars and Python repr do.
+  std::string sci;
+  for (int prec = 0; prec <= 17; ++prec) {
+    std::snprintf(buf, sizeof(buf), "%.*e", prec, value);
+    if (std::strtod(buf, nullptr) == value || prec == 17) {
+      sci = buf;
+      break;
+    }
+  }
+#endif
   bool neg = sci[0] == '-';
   if (neg) sci.erase(0, 1);
   std::size_t epos = sci.find('e');

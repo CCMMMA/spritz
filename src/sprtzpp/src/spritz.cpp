@@ -15,6 +15,7 @@
 #include "sprtzpp/profile.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <future>
 #include <cmath>
 #include <numeric>
@@ -509,9 +510,9 @@ ConcRow receptor_row(const Receptor& rec, double time, const std::optional<DateT
 }
 
 void write_concentration(const std::string& path, const std::vector<ConcRow>& rows, const std::string& format,
-                         const std::string& title) {
+                         const std::string& title, const std::map<std::string, std::string>& global_attributes) {
   std::string fmt = infer_format(path, format);
-  if (fmt == "netcdf") write_cf_concentration(path, rows);
+  if (fmt == "netcdf") write_cf_concentration(path, rows, global_attributes);
   else if (fmt == "calpuff")
     throw DataFormatError("CALPUFF-style binary concentration output is only available in the Python suite");
   else if (fmt == "legacy") write_legacy_table(path, title, rows);
@@ -695,6 +696,92 @@ void grid_time_step(const SuiteConfig& config, const std::vector<double>& levels
       }
 }
 
+// MPI streamed NetCDF output of one time step without a root bottleneck.
+// Step 1: every rank evaluates its grid rows (row, level, x), as above.
+// Step 2: the 3 * nz horizontal maps (variable v, level k; m = 3 k + v) are
+//         dealt cyclically to the ranks (owner = m % size), so levels with
+//         very different compressibility are spread evenly; one alltoallv
+//         sends each owner its maps' rows from every rank.
+// Step 3: owners apply the DEM mask and denormal flush of grid_time_step,
+//         then encode_and_gather_field_maps compresses each map with the
+//         dense variables' filter pipeline and concatenates the chunks on
+//         rank 0, which only stores them (write_time_encoded).  The stored
+//         bytes equal those of the serial writer, so the file is identical.
+// On rank 0 ``chunks[v][k]`` receives every map; other ranks get nothing.
+void grid_time_step_encoded(const SuiteConfig& config, const std::vector<double>& levels, const std::vector<cuda::Puff>& puffs,
+                            const TerrainFields& terrain, const GPUContext& gpu, std::vector<std::vector<unsigned char>> (&chunks)[3]) {
+  auto& par = Parallel::instance();
+  auto gx = config.grid.x(), gy = config.grid.y();
+  const std::size_t nx = gx.size(), ny = gy.size(), nz = levels.size();
+  const int size = par.size(), rank = par.rank();
+  Range rows = par.partition(ny);
+  static std::vector<double> lc, ld, lw;
+  profile::ScopedPhase eval_phase("spritz.grid_evaluate");
+  evaluate_grid_rows(gx, gy, levels, rows, puffs, gpu, lc, ld, lw);
+  eval_phase.stop();
+
+  profile::ScopedPhase transpose_phase("spritz.grid_transpose");
+  const std::size_t n_maps = 3 * nz;
+  auto owned = [&](int r) {
+    std::vector<std::size_t> maps;
+    for (std::size_t m = static_cast<std::size_t>(r); m < n_maps; m += static_cast<std::size_t>(size)) maps.push_back(m);
+    return maps;
+  };
+  const std::vector<double>* local[3] = {&lc, &ld, &lw};
+  const std::size_t nr = rows.size();
+  std::vector<double> send;
+  std::vector<std::size_t> send_counts(static_cast<std::size_t>(size), 0);
+  send.reserve(n_maps * nr * nx);
+  for (int d = 0; d < size; ++d) {
+    for (std::size_t m : owned(d)) {
+      const std::size_t k = m / 3;
+      const std::vector<double>& lv = *local[m % 3];
+      for (std::size_t r = 0; r < nr; ++r) {
+        const double* row = lv.data() + (r * nz + k) * nx;
+        send.insert(send.end(), row, row + nx);
+      }
+    }
+    send_counts[static_cast<std::size_t>(d)] = owned(d).size() * nr * nx;
+  }
+  std::vector<double> recv = par.alltoallv(send, send_counts);
+  send = std::vector<double>();
+  transpose_phase.stop();
+
+  // Received layout: for each source rank s (rank order), for each owned map,
+  // the rows of s.  Scatter and mask one owned map per iteration.
+  profile::ScopedPhase scatter_phase("spritz.grid_scatter");
+  const std::vector<std::size_t> mine = owned(rank);
+  std::vector<std::size_t> source_offset(static_cast<std::size_t>(size) + 1, 0);
+  for (int s = 0; s < size; ++s)
+    source_offset[static_cast<std::size_t>(s) + 1] =
+        source_offset[static_cast<std::size_t>(s)] + mine.size() * partition_indices(ny, size, s).size() * nx;
+  std::vector<std::vector<double>> maps(mine.size());
+  const long long n_mine = static_cast<long long>(mine.size());
+#pragma omp parallel for schedule(static)
+  for (long long jl = 0; jl < n_mine; ++jl) {
+    const std::size_t j = static_cast<std::size_t>(jl);
+    const std::size_t k = mine[j] / 3;
+    std::vector<double>& map = maps[j];
+    map.resize(ny * nx);
+    for (int s = 0; s < size; ++s) {
+      Range rs = partition_indices(ny, size, s);
+      const double* src = recv.data() + source_offset[static_cast<std::size_t>(s)] + j * rs.size() * nx;
+      std::copy(src, src + rs.size() * nx, map.begin() + static_cast<long>(rs.start * nx));
+    }
+    // Same masking and flushing as grid_time_step.
+    for (std::size_t q = 0; q < ny * nx; ++q) {
+      double v = map[q];
+      if (terrain.terrain_m && levels[k] < (*terrain.terrain_m)[q]) v = 0.0;
+      map[q] = v < 1.0e-30 ? 0.0 : v;
+    }
+  }
+  recv = std::vector<double>();
+  scatter_phase.stop();
+  std::vector<std::pair<std::size_t, const double*>> owned_maps;
+  for (std::size_t j = 0; j < mine.size(); ++j) owned_maps.emplace_back(mine[j], maps[j].data());
+  encode_and_gather_field_maps(owned_maps, ny * nx, nz, chunks);
+}
+
 void point_values(const std::vector<Receptor>& points, const std::vector<cuda::Puff>& puffs, std::vector<ConcRow>& rows) {
   const double two_pi_15 = physics::two_pi_pow_1_5();
   for (std::size_t j = 0; j < points.size(); ++j) {
@@ -790,6 +877,55 @@ void gather_receptor_values(std::vector<double>& values, std::size_t n_rows, Ran
 
 }  // namespace
 
+bool broadcast_encoded_writes(const DenseConcentrationWriter* writer) {
+  auto& par = Parallel::instance();
+  if (par.size() <= 1) return false;
+  std::vector<double> flag = {writer && writer->parallel_compression() ? 1.0 : 0.0};
+  par.bcast(flag);
+  return flag[0] != 0.0;
+}
+
+void encode_and_gather_field_maps(const std::vector<std::pair<std::size_t, const double*>>& maps, std::size_t map_values,
+                                  std::size_t nz, std::vector<std::vector<unsigned char>> (&chunks)[3]) {
+  auto& par = Parallel::instance();
+  // Step 1: encode the owned maps (byte shuffle + deflate, as the HDF5
+  // filters of the dense variables), one map per OpenMP iteration.
+  profile::ScopedPhase encode_phase("dense.encode_chunks");
+  std::vector<std::vector<unsigned char>> encoded(maps.size());
+  const long long n_maps = static_cast<long long>(maps.size());
+#pragma omp parallel for schedule(dynamic, 1)
+  for (long long j = 0; j < n_maps; ++j)
+    encoded[static_cast<std::size_t>(j)] = DenseConcentrationWriter::encode_field_map(maps[static_cast<std::size_t>(j)].second, map_values);
+  // Step 2: self-describing payload of doubles: map index, byte count, then
+  // the bytes packed into ceil(bytes / 8) doubles.
+  std::vector<double> payload;
+  for (std::size_t j = 0; j < maps.size(); ++j) {
+    const std::size_t bytes = encoded[j].size();
+    payload.push_back(static_cast<double>(maps[j].first));
+    payload.push_back(static_cast<double>(bytes));
+    const std::size_t at = payload.size();
+    payload.resize(at + (bytes + sizeof(double) - 1) / sizeof(double), 0.0);
+    if (bytes) std::memcpy(payload.data() + at, encoded[j].data(), bytes);
+  }
+  encoded.clear();
+  encode_phase.stop();
+  // Step 3: concatenate every rank's payload on rank 0 and unpack it.
+  profile::ScopedPhase gather_phase("dense.gather_chunks");
+  const std::vector<double> all = par.gather_concat(payload);
+  if (!par.is_root()) return;
+  for (auto& c : chunks) c.assign(nz, {});
+  for (std::size_t at = 0; at + 2 <= all.size();) {
+    const std::size_t m = static_cast<std::size_t>(all[at]), bytes = static_cast<std::size_t>(all[at + 1]);
+    at += 2;
+    if (m >= 3 * nz || at + (bytes + sizeof(double) - 1) / sizeof(double) > all.size())
+      throw DataFormatError("corrupt encoded map payload");
+    auto& dst = chunks[m % 3][m / 3];
+    dst.resize(bytes);
+    if (bytes) std::memcpy(dst.data(), all.data() + at, bytes);
+    at += (bytes + sizeof(double) - 1) / sizeof(double);
+  }
+}
+
 std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_path, const std::string& output,
                          const std::string& output_format, const RunOptions& options) {
   auto& par = Parallel::instance();
@@ -830,6 +966,9 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
     // A single-threaded run has no team to share the compression with, so
     // it keeps the overlapped writer thread as well.
     const bool overlap_writes = writer && (!writer->parallel_compression() || Parallel::omp_threads() == 1);
+    // With MPI and direct chunk writes on rank 0, every rank compresses the
+    // maps it owns (grid_time_step_encoded) and rank 0 only stores bytes.
+    const bool distributed = broadcast_encoded_writes(writer ? &*writer : nullptr);
     setup_phase.stop();
     std::future<void> pending_write;
     // Frame buffers are reused by synchronous writes (the overlapped writer
@@ -841,12 +980,20 @@ std::vector<ConcRow> run(const SuiteConfig& config, const std::string& meteo_pat
       profile::ScopedPhase puff_phase("spritz.build_puffs");
       auto puffs = build_puffs(config, p, wind, terrain, t, sdt);
       puff_phase.stop();
-      grid_time_step(config, levels, puffs, terrain, gpu, conc, dry, wet);
+      std::vector<std::vector<unsigned char>> chunks[3];
+      if (distributed)
+        grid_time_step_encoded(config, levels, puffs, terrain, gpu, chunks);
+      else
+        grid_time_step(config, levels, puffs, terrain, gpu, conc, dry, wet);
       std::vector<ConcRow> point_rows;
       for (const auto& rec : points) point_rows.push_back(receptor_row(rec, t, sdt, false, terrain, config));
       point_values(points, puffs, point_rows);
       rows.insert(rows.end(), point_rows.begin(), point_rows.end());
-      if (writer && !overlap_writes) {
+      if (writer && distributed) {
+        profile::ScopedPhase write_phase("spritz.write");
+        if (!writer->write_time_encoded(t, chunks, point_rows))
+          throw DataFormatError("dense concentration writer refused MPI-encoded chunks for " + output);
+      } else if (writer && !overlap_writes) {
         profile::ScopedPhase write_phase("spritz.write");
         writer->write_time(t, conc, dry, wet, point_rows);
       } else if (writer) {

@@ -132,6 +132,12 @@ as a millimeters-per-hour screening rate, or all increments when all times are
 preserved. SpritzMet downscales the precipitation field using the same
 local-grid transform as the wind field.
 
+In the C++ implementation (`sprtzpp spritzmet-wrf`) the frames of a batch are
+read concurrently: the compressed chunks of the gridded WRF variables are
+fetched with HDF5 direct chunk reads under one library lock and inflated on
+the OpenMP team (`NcFile::prefetch`). The values equal those of an ordinary
+NetCDF read, so products are unchanged; see [sprtzpp.md](sprtzpp.md).
+
 SpritzWRF reads 2 m thermodynamic fields when available. `T2`/`TEMP2` are
 converted to Celsius when stored in Kelvin. `RH2` values larger than 1.5 are
 interpreted as percent and converted to a 0-1 rate. If `RH2` is missing but
@@ -160,13 +166,17 @@ that selected UTC datetime to the local NetCDF-CF `time(time)` coordinate.
 
 The shared WRF workflow processes source time frames as a stream, in batches
 of `ranks × workers` frames. With `--decomposition frames` (the `auto` default
-when there are enough frames), each rank or worker opens and downscales whole
+when there are at least as many frames as ranks, or with `--advanced-physics`
+and more than one frame), each rank or worker opens and downscales whole
 frames with the serial kernel, and rank 0 receives them in time order. With
 `--decomposition rows`, rank 0 opens one source frame, broadcasts it to the MPI
 workers, and gathers the interpolated row slabs before applying the
 row-coupled physics and terrain operators. In both modes the product is
 identical to a serial run, and rank 0 is the only rank that writes NetCDF,
-JSON, or CALMET output. Completed frames are persisted every
+JSON, or CALMET output. In sprtzpp each rank also compresses the map chunks of
+the frames it computed (byte shuffle + deflate, as the HDF5 filters) and then
+sends rank 0 only the frame's shapes and metadata with those chunks, so rank 0
+stores encoded chunks without receiving, combining or compressing raw fields. Completed frames are persisted every
 `--checkpoint-interval` frames (default 6; 0 writes only at the end). The first
 write is atomic, and later checkpoints append to the unlimited `time` dimension.
 `--netcdf-deflate-level` (0–9, default 4) trades file size for write speed.

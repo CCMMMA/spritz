@@ -14,6 +14,8 @@
 #include "sprtzpp/config.hpp"
 #include "sprtzpp/datetime.hpp"
 #include "sprtzpp/geodesy.hpp"
+#include <map>
+
 #include "sprtzpp/h5direct.hpp"
 #include "sprtzpp/json.hpp"
 #include "sprtzpp/log.hpp"
@@ -72,6 +74,12 @@ static void test_json() {
   CHECK(py_float_repr(0.1) == "0.1");
   CHECK(py_float_repr(1e-30) == "1e-30");
   CHECK(py_float_repr(100.0) == "100.0");
+  // Shortest round-trip digits, also with the snprintf fallback of old compilers.
+  CHECK(py_float_repr(1.0 / 3.0) == "0.3333333333333333");
+  CHECK(py_float_repr(5e-324) == "5e-324");
+  CHECK(py_float_repr(1.7976931348623157e308) == "1.7976931348623157e+308");
+  CHECK(py_float_repr(9.5367431640625e-07) == "9.5367431640625e-07");
+  CHECK(py_float_repr(-123456789.125) == "-123456789.125");
 }
 
 static void test_geodesy() {
@@ -197,16 +205,104 @@ static void test_h5direct() {
   std::filesystem::remove(path);
 }
 
+// Parallel chunk reads (NcFile::prefetch / h5direct::read_variables): partial
+// edge chunks, shuffle + deflate, plain chunked data, integer and float
+// types and scale_factor must give exactly the values of nc_get_var_double.
+static void test_h5direct_read() {
+  const unsigned char bytes[6] = {1, 2, 3, 4, 5, 6};
+  auto enc = h5direct::encode_chunk(bytes, 6, 2, true, 3);
+  auto dec = h5direct::decode_chunk(enc.data(), enc.size(), 6, 2, true, h5direct::available());
+  if (h5direct::available()) CHECK(dec.size() == 6 && std::memcmp(dec.data(), bytes, 6) == 0);
+  if (!netcdf_available() || !h5direct::available()) return;
+  const std::string path = (std::filesystem::temp_directory_path() / "sprtzpp_h5direct_read_test.nc").string();
+  const std::size_t nt = 2, nz = 3, ny = 67, nx = 71, plane = ny * nx;
+  std::vector<float> fv(nt * nz * plane);
+  std::vector<int> iv(ny * nx);
+  std::vector<double> dv(nz * plane), sv(nt * nz * plane);
+  for (std::size_t i = 0; i < fv.size(); ++i) fv[i] = static_cast<float>(std::sin(0.11 * static_cast<double>(i)) * 30.0);
+  for (std::size_t i = 0; i < iv.size(); ++i) iv[i] = static_cast<int>(i % 97) - 40;
+  for (std::size_t i = 0; i < dv.size(); ++i) dv[i] = std::cos(0.07 * static_cast<double>(i)) * 1e3;
+  for (std::size_t i = 0; i < sv.size(); ++i) sv[i] = static_cast<double>(i % 251);
+  {
+    NcFile f = NcFile::create(path);
+    f.def_dim("Time", nt);
+    f.def_dim("z", nz);
+    f.def_dim("y", ny);
+    f.def_dim("x", nx);
+    int a = f.def_var("F", nct::FLOAT, {"Time", "z", "y", "x"}, true, 2);
+    f.def_chunking(a, {1, nz, 16, 15});  // partial edge chunks in y and x
+    int b = f.def_var("I", nct::INT, {"y", "x"}, true, 5);
+    f.def_chunking(b, {10, 10});
+    int c = f.def_var("D", nct::DOUBLE, {"z", "y", "x"});
+    f.def_chunking(c, {1, 20, 71});  // chunked, no filters
+    int d = f.def_var("S", nct::DOUBLE, {"Time", "z", "y", "x"}, true, 1);
+    f.def_chunking(d, {1, 1, ny, nx});
+    f.att_double(d, "scale_factor", 0.5);
+    f.att_double(d, "add_offset", -3.0);
+    f.put_float(a, fv);
+    f.put_int(b, iv);
+    f.put_double(c, dv);
+    f.put_double(d, sv);
+    f.close();
+  }
+  std::map<std::string, std::vector<double>> serial;
+  {
+    NcFile f = NcFile::open(path);
+    for (const char* n : {"F", "I", "D", "S"}) serial[n] = f.get_double(n);
+  }
+  NcFile f = NcFile::open(path);
+  CHECK(f.prefetch({"F", "I", "D", "S", "missing"}) == 4);
+  for (const char* n : {"F", "I", "D", "S"}) {
+    auto v = f.get_double(n);
+    CHECK(v == serial[n]);
+  }
+  CHECK(f.get_double("F") == serial["F"]);  // second read: NetCDF-C path
+  CHECK(serial["S"][3] == 0.5 * 3.0 - 3.0);
+  f.close();
+  std::filesystem::remove(path);
+}
+
+static void test_encoded_maps_roundtrip() {
+  // MPI transfer of pre-encoded SpritzMet chunks keeps every byte.
+  sprtzpp::spritzmet::EncodedMaps maps;
+  maps["eastward_wind"] = {{1, 2, 3}, {}, {255, 0}};
+  maps["U10M"] = {{7}};
+  auto back = sprtzpp::spritzmet::unpack_encoded_maps(sprtzpp::spritzmet::pack_encoded_maps(maps));
+  CHECK(back == maps);
+}
+
+static void test_fire_step_count() {
+  // Idle MPI ranks take part in exactly the ROS reductions of run(): one per
+  // step whose intensity is read, plus the result when the last is not.
+  for (double interval : {900.0, 7.0, 1e9}) {
+    sprtzpp::FireConfig cfg;
+    cfg.realizations = 1;
+    cfg.rng_mode = "parallel";
+    cfg.t_max_seconds = 1234.0;
+    cfg.output_interval_seconds = interval;
+    sprtzpp::spritzfire::FireFront front(std::vector<float>(9, 0.0f), std::vector<std::int8_t>(9, 3), 3, 3, cfg, 30.0);
+    std::size_t calls = 0;
+    front.set_ros_reducer([&calls](std::vector<float>&) { ++calls; });
+    front.run(std::vector<float>(9, 5.0f), std::vector<float>(9, 1.0f), nullptr, 0.0, false);
+    CHECK(calls == front.ros_reduction_count(0.0));
+    CHECK(calls > 0);
+    CHECK(calls <= front.step_count(0.0) + 1);
+  }
+}
+
 int main() {
   log::configure(false);
   test_rng();
   test_numerics();
   test_datetime();
   test_json();
+  test_encoded_maps_roundtrip();
+  test_fire_step_count();
   test_geodesy();
   test_physics();
   test_fire();
   test_h5direct();
+  test_h5direct_read();
   if (failures) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);
     return 1;

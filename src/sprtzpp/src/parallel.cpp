@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 
 #include "sprtzpp/cuda_kernels.hpp"
@@ -131,6 +132,116 @@ void Parallel::allreduce_sum(std::vector<unsigned char>& values) const {
     MPI_Allreduce(MPI_IN_PLACE, values.data(), static_cast<int>(values.size()), MPI_UNSIGNED_CHAR, MPI_MAX, MPI_COMM_WORLD);
 #else
   (void)values;
+#endif
+}
+
+void Parallel::allreduce_max(float* values, std::size_t n) const {
+#ifdef SPRTZPP_HAVE_MPI
+  if (enabled_ && n > 0) MPI_Allreduce(MPI_IN_PLACE, values, static_cast<int>(n), MPI_FLOAT, MPI_MAX, MPI_COMM_WORLD);
+#else
+  (void)values;
+  (void)n;
+#endif
+}
+
+void Parallel::allreduce_max(long long* values, std::size_t n) const {
+#ifdef SPRTZPP_HAVE_MPI
+  if (enabled_ && n > 0) MPI_Allreduce(MPI_IN_PLACE, values, static_cast<int>(n), MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+#else
+  (void)values;
+  (void)n;
+#endif
+}
+
+#ifdef SPRTZPP_HAVE_MPI
+namespace {
+void counts_displs(const std::vector<std::size_t>& counts, std::vector<int>& c, std::vector<int>& d) {
+  c.resize(counts.size());
+  d.resize(counts.size());
+  std::size_t at = 0;
+  for (std::size_t r = 0; r < counts.size(); ++r) {
+    if (at + counts[r] > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+      throw std::overflow_error("MPI gather larger than INT_MAX elements");
+    c[r] = static_cast<int>(counts[r]);
+    d[r] = static_cast<int>(at);
+    at += counts[r];
+  }
+}
+}  // namespace
+#endif
+
+void Parallel::allgatherv(std::vector<double>& full, const std::vector<std::size_t>& counts) const {
+#ifdef SPRTZPP_HAVE_MPI
+  if (!enabled_) return;
+  std::vector<int> c, d;
+  counts_displs(counts, c, d);
+  MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL, full.data(), c.data(), d.data(), MPI_DOUBLE, MPI_COMM_WORLD);
+#else
+  (void)full;
+  (void)counts;
+#endif
+}
+
+void Parallel::gatherv(std::vector<double>& full, const std::vector<std::size_t>& counts) const {
+#ifdef SPRTZPP_HAVE_MPI
+  if (!enabled_) return;
+  std::vector<int> c, d;
+  counts_displs(counts, c, d);
+  const std::size_t me = static_cast<std::size_t>(rank_);
+  if (rank_ == 0)
+    MPI_Gatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL, full.data(), c.data(), d.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+  else
+    MPI_Gatherv(full.data() + d[me], c[me], MPI_DOUBLE, nullptr, nullptr, nullptr, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+#else
+  (void)full;
+  (void)counts;
+#endif
+}
+
+std::vector<double> Parallel::gather_concat(const std::vector<double>& mine, std::vector<std::size_t>* counts) const {
+  if (!enabled_) {
+    if (counts) *counts = {mine.size()};
+    return mine;
+  }
+#ifdef SPRTZPP_HAVE_MPI
+  long long n = static_cast<long long>(mine.size());
+  std::vector<long long> sizes(rank_ == 0 ? static_cast<std::size_t>(size_) : 0);
+  MPI_Gather(&n, 1, MPI_LONG_LONG, sizes.data(), 1, MPI_LONG_LONG, 0, MPI_COMM_WORLD);
+  std::vector<double> out;
+  std::vector<int> c, d;
+  if (rank_ == 0) {
+    std::vector<std::size_t> sz(sizes.begin(), sizes.end());
+    counts_displs(sz, c, d);
+    out.resize(static_cast<std::size_t>(d.back()) + static_cast<std::size_t>(c.back()));
+    if (counts) *counts = sz;
+  }
+  MPI_Gatherv(mine.data(), static_cast<int>(n), MPI_DOUBLE, out.data(), c.data(), d.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+  return out;
+#else
+  return mine;
+#endif
+}
+
+std::vector<double> Parallel::alltoallv(const std::vector<double>& send, const std::vector<std::size_t>& send_counts,
+                                        std::vector<std::size_t>* recv_counts) const {
+  if (!enabled_) {
+    if (recv_counts) *recv_counts = {send.size()};
+    return send;
+  }
+#ifdef SPRTZPP_HAVE_MPI
+  const std::size_t n = static_cast<std::size_t>(size_);
+  std::vector<long long> sc(send_counts.begin(), send_counts.end()), rc(n);
+  MPI_Alltoall(sc.data(), 1, MPI_LONG_LONG, rc.data(), 1, MPI_LONG_LONG, MPI_COMM_WORLD);
+  std::vector<std::size_t> rsz(rc.begin(), rc.end());
+  std::vector<int> scnt, sdis, rcnt, rdis;
+  counts_displs(send_counts, scnt, sdis);
+  counts_displs(rsz, rcnt, rdis);
+  std::vector<double> out(static_cast<std::size_t>(rdis.back()) + static_cast<std::size_t>(rcnt.back()));
+  MPI_Alltoallv(send.data(), scnt.data(), sdis.data(), MPI_DOUBLE, out.data(), rcnt.data(), rdis.data(), MPI_DOUBLE, MPI_COMM_WORLD);
+  if (recv_counts) *recv_counts = rsz;
+  return out;
+#else
+  return send;
 #endif
 }
 

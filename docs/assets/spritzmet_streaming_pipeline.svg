@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" font-family="Helvetica, Arial, sans-serif" font-size="13">
   <title>Streaming frame pipeline and output costs</title>
-  <desc>Per batch: serial WRF read (NetCDF-C/HDF5 is not thread-safe), parallel downscaling, gather on rank 0, optional checkpoint and final compressed write. The dispersion writer overlaps compression of frame t with computation of frame t+1.</desc>
+  <desc>Per batch: WRF read (serial in Python; in C++ frames are read concurrently with library calls serialised and chunk inflation on the OpenMP team), parallel downscaling, gather on rank 0, optional checkpoint and final compressed write. The dispersion writer overlaps compression of frame t with computation of frame t+1.</desc>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#4a5568"/></marker>
     <style>
@@ -15,8 +15,8 @@
 
   <rect x="24" y="62" width="160" height="74" rx="6" fill="#edf2f7" stroke="#4a5568"/>
   <text x="104" y="88" text-anchor="middle" class="l">read WRF hours</text>
-  <text x="104" y="106" text-anchor="middle" class="s">serial (HDF5 not</text>
-  <text x="104" y="122" text-anchor="middle" class="s">thread-safe)</text>
+  <text x="104" y="106" text-anchor="middle" class="s">Python serial; C++</text>
+  <text x="104" y="122" text-anchor="middle" class="s">parallel inflate</text>
   <path d="M186 99 H222" class="e"/>
   <rect x="224" y="62" width="200" height="74" rx="6" fill="#e8f0fb" stroke="#3b6fb6"/>
   <text x="324" y="88" text-anchor="middle" class="l">downscale frames</text>

@@ -1,12 +1,23 @@
 """SpritzFire MPI realization splitting.
 
-Realizations are split into ceil-sized chunks across ranks; rank ``r`` draws
-its chunk from an independent stream seeded with ``fire.seed + r``.  The
-ensemble is therefore statistically, not bitwise, equivalent to a serial run
-(the serial NumPy mode draws all realizations from one sequential stream).
+``fire.rng_mode = "numpy"`` (default): realizations are split into ceil-sized
+chunks across ranks; rank ``r`` draws its chunk from an independent stream
+seeded with ``fire.seed + r``.  The ensemble is therefore statistically, not
+bitwise, equivalent to a serial run (the serial NumPy mode draws all
+realizations from one sequential stream).
+
+``fire.rng_mode = "parallel"``: every draw is keyed by the global realization
+index (counter-based CA draws, per-realization spotting streams), so the
+realizations are split into balanced contiguous blocks with the configured
+seed, and the only coupling between realizations, the per-step maximum rate
+of spread that defines the fireline intensity (snapshots, result, spotting),
+is max-reduced over ranks at every step.  Snapshot probabilities are combined
+from integer burning counts.  The products are then bit-identical to a serial
+run for any number of ranks.
+
 Everything that does not depend on the random stream follows the serial path:
-the configured default wind, the deterministic fireline intensity, snapshot
-times, and the NetCDF/JSON/CSV/GeoJSON products written by rank 0 only.
+the configured default wind, snapshot times, and the NetCDF/JSON/CSV/GeoJSON
+products written by rank 0 only.
 """
 
 from __future__ import annotations
@@ -82,6 +93,37 @@ def combine_snapshots(parts: list[tuple[int, list[dict[str, Any]]]], total: int)
     return combined
 
 
+def realization_range(total: int, size: int, rank: int, balanced: bool) -> tuple[int, int]:
+    """Global realizations ``[start, end)`` of ``rank``: balanced blocks or ceil-sized chunks."""
+    if balanced:
+        base, rem = divmod(total, size)
+        start = rank * base + min(rank, rem)
+        return start, start + base + (1 if rank < rem else 0)
+    chunk = int(np.ceil(total / size))
+    start = rank * chunk
+    return start, min(total, start + chunk)
+
+
+def combine_counts(parts: list[tuple[int, list[dict[str, Any]]]], total: int) -> list[dict[str, Any]]:
+    """Ensemble snapshots from per-rank burning counts: ``float32(sum(counts) / total)``.
+
+    This is the serial ``fire_probability`` (integer count over all
+    realizations divided by their number), so the combination is exact.
+    Snapshot times and the (max-reduced) intensity are identical on every rank.
+    """
+    if not parts:
+        return []
+    base = parts[0][1]
+    out = []
+    for index, snapshot in enumerate(base):
+        counts = np.zeros(np.asarray(snapshot["fire_probability"]).shape, dtype=np.float64)
+        for _, snaps in parts:
+            counts += np.asarray(snaps[index]["fire_probability"], dtype=np.float64)
+        out.append({"t": float(snapshot["t"]), "fire_probability": (counts / float(total)).astype(np.float32),
+                    "intensity": np.asarray(snapshot["intensity"], dtype=np.float32).copy()})
+    return out
+
+
 def run_mpi(config_path: str, output_dir: str, config_override=None, interchange: str = "netcdf") -> dict[str, str]:
     try:
         from mpi4py import MPI
@@ -92,21 +134,40 @@ def run_mpi(config_path: str, output_dir: str, config_override=None, interchange
     size = comm.Get_size()
     config = config_override if rank == 0 and config_override is not None else (load_config(config_path) if rank == 0 else None)
     config = comm.bcast(config, root=0)
-    # Step 1: ceil-chunk realization split with an independent seed per rank.
     total = int(config.fire.realizations if config.fire else 100)
-    chunk = int(np.ceil(total / size))
-    start = rank * chunk
-    end = min(total, start + chunk)
+    exact = bool(config.fire) and str(getattr(config.fire, "rng_mode", "numpy")) == "parallel"
+    start, end = realization_range(total, size, rank, exact)
     local_n = max(0, end - start)
-    fire_cfg = replace(config.fire, realizations=max(local_n, 1), seed=int(config.fire.seed) + rank) if config.fire else None
+    if exact:
+        # Step 1 (parallel RNG): balanced blocks of global realizations with
+        # the configured seed; draws are keyed by the global index.
+        fire_cfg = replace(config.fire, realizations=max(local_n, 1))
+    else:
+        # Step 1 (NumPy RNG): ceil-chunk split with an independent seed per rank.
+        fire_cfg = replace(config.fire, realizations=max(local_n, 1), seed=int(config.fire.seed) + rank) if config.fire else None
     local_config = replace(config, fire=fire_cfg)
-    LOGGER.info("SpritzFire MPI: rank %d realizations [%d, %d) seed=%s", rank, start, end, getattr(fire_cfg, "seed", None))
+    LOGGER.info("SpritzFire MPI: rank %d realizations [%d, %d) seed=%s%s", rank, start, end, getattr(fire_cfg, "seed", None),
+                " (global realization streams)" if exact else "")
     front = demo_firefront_from_config(local_config)
+    if exact:
+        front.set_realization_offset(start)
+
+        def _max_reduce(ros_grid: np.ndarray) -> np.ndarray:
+            out = np.empty_like(ros_grid)
+            comm.Allreduce(np.ascontiguousarray(ros_grid), out, op=MPI.MAX)
+            return out
+
+        front.ros_reducer = _max_reduce
     # Step 2: the same configured wind as the serial workflow.
     ws, wd = default_fire_wind(config)
     # Step 3: each rank ships only the bounding box of its burning cells.
     # Burning is monotone, so the final box covers every snapshot; outside it
     # burning and snapshot probabilities are zero and arrivals are infinite.
+    if exact and not local_n:
+        # More ranks than realizations: take part in every ROS reduction.
+        zeros = np.zeros((front.ny, front.nx), dtype=np.float32)
+        for _ in range(front.ros_reduction_count()):
+            _max_reduce(zeros)
     if local_n:
         result = front.run(ws, wd)
         window = front._active_window(0)
@@ -114,7 +175,9 @@ def run_mpi(config_path: str, output_dir: str, config_override=None, interchange
         snapshots = [
             {
                 "t": s["t"],
-                "fire_probability": np.asarray(s["fire_probability"])[r0:r1, c0:c1].copy(),
+                # Parallel RNG: integer burning counts (exact), else probabilities.
+                "fire_probability": (np.rint(np.asarray(s["fire_probability"], dtype=np.float64)[r0:r1, c0:c1] * local_n)
+                                     if exact else np.asarray(s["fire_probability"])[r0:r1, c0:c1].copy()),
                 "intensity": s["intensity"] if rank == 0 else None,
             }
             for s in result["snapshots"]
@@ -156,14 +219,14 @@ def run_mpi(config_path: str, output_dir: str, config_override=None, interchange
             arr[sl] = a
             local = []
             for snap in snaps:
-                prob = np.zeros((u1 - u0, v1 - v0), dtype=np.float32)
+                prob = np.zeros((u1 - u0, v1 - v0), dtype=np.float64 if exact else np.float32)
                 prob[sl[1], sl[2]] = snap["fire_probability"]
                 local.append({"t": snap["t"], "fire_probability": prob, "intensity": snap["intensity"]})
             snapshot_parts.append((n, local))
             offset += n
         fire_probability[u0:u1, v0:v1] = burn.mean(axis=0).astype(np.float32)
         arrival_time[u0:u1, v0:v1] = mean_arrival_time(arr)
-        snapshots = combine_snapshots(snapshot_parts, total)
+        snapshots = combine_counts(snapshot_parts, total) if exact else combine_snapshots(snapshot_parts, total)
         for snap in snapshots:
             full = np.zeros((ny, nx), dtype=np.float32)
             full[u0:u1, v0:v1] = snap["fire_probability"]

@@ -2,6 +2,14 @@
 
 `minimal.json` and `minimal.inp` describe the same synthetic domain: a 5 x 4 local grid, two stations, one point source, and two receptors.
 
+`particles_parallel_rng.json` runs the particle backend on the same domain with
+the opt-in order-independent random streams (`run.particle_rng_mode =
+"parallel"`, 256-particle blocks) and both receptor and gridded output:
+
+```bash
+sprtz run examples/particles_parallel_rng.json --output-dir output-particles-parallel --interchange netcdf
+```
+
 Recommended interoperability workflow uses NetCDF-CF:
 
 ```bash
